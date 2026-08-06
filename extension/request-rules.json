@@ -1,0 +1,27 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "Origin",
+          "operation": "set",
+          "value": "https://space.bilibili.com"
+        },
+        {
+          "header": "Referer",
+          "operation": "set",
+          "value": "https://space.bilibili.com/"
+        }
+      ]
+    },
+    "condition": {
+      "urlFilter": "|https://api.bilibili.com/x/relation/modify",
+      "domainType": "thirdParty",
+      "requestMethods": ["post"],
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  }
+]

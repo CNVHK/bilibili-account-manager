@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>B站账号管理工具</title>
+    <script src="theme-loader.js"></script>
+    <link rel="stylesheet" href="dashboard.css">
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand-block">
+        <img class="brand-mark" src="assets/brand-mark.png" alt="">
+        <h1>B站账号管理工具</h1>
+      </div>
+      <nav class="tabs" aria-label="功能模块">
+        <button class="tab is-active" data-tab="following">关注清理</button>
+        <button class="tab" data-tab="fans">粉丝清理</button>
+        <button class="tab" data-tab="logs">操作日志</button>
+      </nav>
+      <div class="header-tools">
+        <div class="theme-switcher" aria-label="界面主题">
+          <button class="theme-option is-active" data-theme-value="system">跟随系统</button>
+          <button class="theme-option" data-theme-value="light">浅色</button>
+          <button class="theme-option" data-theme-value="dark">深色</button>
+        </div>
+        <div class="session-card">
+          <div class="session-avatar-wrap">
+            <img id="sessionAvatar" class="session-avatar is-hidden" alt="当前 B站账号头像" referrerpolicy="no-referrer">
+            <span id="connectionDot" class="status-dot"></span>
+          </div>
+          <div>
+            <strong id="connectionText">正在连接 B站…</strong>
+            <p id="sessionText">正在读取账号信息</p>
+          </div>
+          <button id="reconnectBtn" class="button button-ghost">重新连接</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-shell">
+      <section id="workspacePanel" class="workspace">
+        <aside class="control-panel">
+          <div class="panel-heading">
+            <h2 id="modeTitle">关注清理</h2>
+            <p class="muted">设置范围和规则，再检查右侧候选。</p>
+          </div>
+
+          <h3 class="section-label">扫描范围</h3>
+          <div class="form-grid">
+            <label>
+              扫描数量
+              <select id="scanLimitSelect">
+                <option value="100">前 100 个</option>
+                <option value="500" selected>前 500 个</option>
+                <option value="all">全部</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <label id="customLimitWrap" class="is-hidden">
+              自定义数量
+              <input id="customLimitInput" type="number" min="1" max="50000" value="1000">
+            </label>
+            <label>
+              筛选预设
+              <select id="presetSelect">
+                <option value="custom">自定义</option>
+                <option value="smallCreator">低粉关注</option>
+                <option value="inactive">长期未投稿</option>
+                <option value="neverPosted">从未投稿</option>
+                <option value="suspicious">可疑营销账号</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="followingFilters" class="quick-filter">
+            <h3 class="section-label">候选条件</h3>
+            <div class="rule-row">
+              <label class="check-row"><input id="followersRuleInput" type="checkbox" checked>按粉丝数</label>
+              <div class="range-row">
+                <label>最低<input id="followerMinInput" type="number" min="0" value="0"></label>
+                <label>最高<input id="followerMaxInput" type="number" min="0" value="1000"></label>
+              </div>
+            </div>
+            <p class="field-note">粉丝数缺失时会自动补全，无需额外设置。</p>
+          </div>
+
+          <div id="fanFilters" class="quick-filter is-hidden">
+            <h3 class="section-label">候选条件</h3>
+            <label>
+              风险分数至少为
+              <input id="riskThresholdInput" type="number" min="1" max="20" value="3">
+            </label>
+            <p class="field-note">默认识别营销关键词、联系方式、默认头像和空签名。</p>
+          </div>
+
+          <div class="button-stack">
+            <button id="scanBtn" class="button button-primary">开始扫描</button>
+            <button id="stopBtn" class="button button-secondary" disabled>暂停任务</button>
+          </div>
+
+          <details id="advancedFilters" class="filter-group advanced-filters">
+            <summary>高级设置</summary>
+            <div class="range-row">
+              <label>跳过前 N 个<input id="skipCountInput" type="number" min="0" max="50000" value="0"></label>
+              <label>操作间隔（毫秒）<input id="delayInput" type="number" min="800" step="100" value="1600"></label>
+            </div>
+            <label>多条规则
+              <select id="matchModeSelect"><option value="all">全部满足</option><option value="any">满足任一</option></select>
+            </label>
+            <label>白名单（UID 或用户名，每行一个）<textarea id="whitelistInput" rows="3" placeholder="2233&#10;常看的UP主"></textarea></label>
+            <label>数据无法读取时
+              <select id="unknownPolicySelect"><option value="exclude">不列入候选</option><option value="include">仍列入并标记未知</option></select>
+            </label>
+
+            <div id="followingAdvancedFilters" class="advanced-section">
+              <h4>更多关注条件</h4>
+              <label>包含关键词<input id="includeKeywordsInput" placeholder="用户名或签名，逗号分隔"></label>
+              <label>排除关键词<input id="excludeKeywordsInput" placeholder="命中后不进入候选"></label>
+              <div class="range-row">
+                <label>认证状态<select id="officialFilterSelect"><option value="any">不限</option><option value="unverified">未认证</option><option value="verified">已认证</option></select></label>
+                <label>关系状态<select id="mutualFilterSelect"><option value="any">不限</option><option value="mutual">仅互关</option><option value="notMutual">非互关</option></select></label>
+              </div>
+              <label>特别关注<select id="specialFilterSelect"><option value="any">不限</option><option value="only">仅特别关注</option><option value="exclude">排除特别关注</option></select></label>
+              <label>关注分组标签（逗号分隔）<input id="tagFilterInput" placeholder="输入标签 ID"></label>
+            </div>
+
+            <div id="fanAdvancedFilters" class="advanced-section is-hidden">
+              <h4>粉丝风险规则</h4>
+              <label class="check-row"><input id="riskDefaultAvatarInput" type="checkbox" checked>默认头像 +1</label>
+              <label class="check-row"><input id="riskBlankSignInput" type="checkbox" checked>空签名 +1</label>
+              <label class="check-row"><input id="riskContactInput" type="checkbox" checked>疑似联系方式 +3</label>
+              <label class="check-row"><input id="riskVerifiedDiscountInput" type="checkbox" checked>认证账号 -2</label>
+              <label>风险关键词<textarea id="riskKeywordsInput" rows="4">bili_,加微信,微信,wx,qq,电报,telegram,tg,资源,福利,同城,上门,广告,推广,兼职,看片,片源</textarea></label>
+            </div>
+
+            <div class="advanced-section">
+              <h4>活跃度与账号状态</h4>
+              <label class="check-row"><input id="detailLookupInput" type="checkbox">启用投稿与账号状态条件</label>
+              <label>最后投稿距今至少（天，0 为关闭）<input id="inactiveDaysInput" type="number" min="0" value="0"></label>
+              <label class="check-row"><input id="neverPostedInput" type="checkbox">仅从未投稿</label>
+              <div class="range-row">
+                <label>统计窗口（天）<input id="recentWindowInput" type="number" min="1" value="90"></label>
+                <label>窗口内投稿不超过<input id="recentPostMaxInput" type="number" min="-1" value="-1"></label>
+              </div>
+              <label>关注/粉丝比至少（0 为关闭）<input id="ratioMinInput" type="number" min="0" step="0.1" value="0"></label>
+              <label class="check-row"><input id="abnormalOnlyInput" type="checkbox">仅账号状态异常</label>
+            </div>
+            <button id="openBiliBtn" class="button button-ghost">打开 B站</button>
+          </details>
+
+          <div class="project-links" aria-label="作者与交流">
+            <span>工具与反馈</span>
+            <a href="https://space.bilibili.com/515235067" target="_blank" rel="noreferrer">作者主页 · ElectroByte</a>
+            <a id="qqGroupLink" class="is-hidden" href="#" target="_blank" rel="noreferrer">交流QQ群</a>
+          </div>
+
+        </aside>
+
+        <section class="results-panel">
+          <div class="results-header">
+            <div>
+              <h2 id="resultTitle">等待扫描</h2>
+              <p id="resultSummary" class="muted">连接 B站后开始扫描。</p>
+            </div>
+            <div class="header-actions">
+              <button id="selectAllBtn" class="button button-ghost" disabled>选择全部候选</button>
+              <button id="clearSelectionBtn" class="button button-ghost" disabled>清空选择</button>
+              <button id="exportBtn" class="button button-ghost" disabled>导出当前快照</button>
+            </div>
+          </div>
+
+          <div id="progressWrap" class="progress-wrap is-hidden" aria-live="polite">
+            <div class="progress-main">
+              <div class="progress-copy">
+                <strong id="progressText">准备中…</strong>
+                <span id="progressStage">等待开始</span>
+              </div>
+              <div class="progress-track"><div id="progressBar" class="progress-bar"></div></div>
+              <button id="progressToggleBtn" class="progress-toggle" type="button" aria-expanded="true">收起详情</button>
+            </div>
+            <div id="progressDetails" class="progress-details">
+              <div><span>已扫描</span><strong id="progressScanned">0</strong></div>
+              <div><span>本次目标</span><strong id="progressTarget">—</strong></div>
+              <div><span>当前候选</span><strong id="progressCandidates">0</strong></div>
+              <div><span>当前批次</span><strong id="progressBatch">—</strong></div>
+              <div class="progress-current-account"><span>当前账号</span><strong id="progressCurrentAccount">—</strong></div>
+              <div><span>数据补全</span><strong id="progressEnriched">0</strong></div>
+              <div><span>读取失败</span><strong id="progressFailed">0</strong></div>
+              <div><span>总量参考</span><strong id="progressAvailable">—</strong></div>
+              <div><span>已用时间</span><strong id="progressElapsed">0 秒</strong></div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th class="checkbox-cell"><span class="sr-only">选择</span></th>
+                  <th>账号</th>
+                  <th id="metricHeader">粉丝数</th>
+                  <th>入选原因</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="candidateBody">
+                <tr class="empty-row"><td colspan="5">尚无候选数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="execute-bar">
+            <div>
+              <strong id="selectionCount">已选择 0 项</strong>
+              <p class="muted">单次最多处理 50 项。</p>
+            </div>
+            <div id="fanActionWrap" class="fan-action is-hidden">
+              <label for="fanActionSelect">粉丝操作</label>
+              <select id="fanActionSelect">
+                <option value="removeFan">移除粉丝</option>
+                <option value="block">加入黑名单</option>
+              </select>
+            </div>
+            <button id="executeBtn" class="button button-danger" disabled>执行已选操作</button>
+          </div>
+        </section>
+      </section>
+
+      <section id="logsPanel" class="logs-panel is-hidden">
+        <div class="results-header">
+          <div>
+            <h2>操作日志</h2>
+            <p class="muted">保留最近 1000 条扫描与执行记录。</p>
+          </div>
+          <div class="header-actions">
+            <button id="exportLogsBtn" class="button button-ghost">导出日志</button>
+            <button id="clearLogsBtn" class="button button-danger-soft">清空日志</button>
+          </div>
+        </div>
+        <div id="logList" class="log-list"></div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="dashboard.js"></script>
+  </body>
+</html>

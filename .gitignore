@@ -1,0 +1,21 @@
+# Browser and visual-test output
+.playwright-cli/
+output/
+extension/_metadata/
+
+# Release binaries and signing material
+releases/*.zip
+*.crx
+*.pem
+
+# Local product-design artifacts
+artifact.json
+product-form-artifact.json
+B站关系整理工具需求分析.html
+B站清理工具-MVP与产品形态决策.html
+design-qa.md
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+*.log
