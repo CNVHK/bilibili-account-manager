@@ -12,12 +12,12 @@ const STORAGE_KEYS = {
 };
 
 const DEFAULT_SETTINGS = {
-  settingsVersion: 2,
+  settingsVersion: 3,
   scanLimit: "500",
   customLimit: 1000,
   skipCount: 0,
   delay: 1600,
-  preset: "custom",
+  preset: "smallCreator",
   matchMode: "all",
   whitelist: "",
   unknownPolicy: "exclude",
@@ -249,7 +249,7 @@ async function addLog(type, message, detail = null, level = "info") {
 
 function readSettingsFromForm() {
   return {
-    settingsVersion: 2,
+    settingsVersion: 3,
     scanLimit: elements.scanLimitSelect.value,
     customLimit: clampNumber(elements.customLimitInput.value, 1, 50000, 1000),
     skipCount: clampNumber(elements.skipCountInput.value, 0, 50000, 0),
@@ -1181,11 +1181,38 @@ function bindEvents() {
 
 async function init() {
   const savedSettings = await readStorage(STORAGE_KEYS.settings, {});
+  const previousSettingsVersion = Number(savedSettings.settingsVersion || 0);
   state.settings = { ...DEFAULT_SETTINGS, ...savedSettings };
-  if ((savedSettings.settingsVersion || 0) < 2 && !parseKeywords(state.settings.riskKeywords).includes("bili_")) {
+  if (previousSettingsVersion < 2 && !parseKeywords(state.settings.riskKeywords).includes("bili_")) {
     state.settings.riskKeywords = `bili_,${state.settings.riskKeywords}`;
   }
-  state.settings.settingsVersion = 2;
+  if (previousSettingsVersion < 3) {
+    Object.assign(state.settings, {
+      preset: "smallCreator",
+      skipCount: 0,
+      delay: DEFAULT_SETTINGS.delay,
+      matchMode: "all",
+      whitelist: "",
+      unknownPolicy: "exclude",
+      followersRule: true,
+      followerMin: 0,
+      followerMax: 1000,
+      includeKeywords: "",
+      excludeKeywords: "",
+      officialFilter: "any",
+      mutualFilter: "any",
+      specialFilter: "any",
+      tagFilter: "",
+      detailLookup: false,
+      inactiveDays: 0,
+      neverPosted: false,
+      recentWindow: DEFAULT_SETTINGS.recentWindow,
+      recentPostMax: -1,
+      ratioMin: 0,
+      abnormalOnly: false
+    });
+  }
+  state.settings.settingsVersion = 3;
   await writeStorage(STORAGE_KEYS.settings, state.settings);
   state.logs = await readStorage(STORAGE_KEYS.logs, []);
   writeSettingsToForm(state.settings);
