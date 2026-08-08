@@ -1,0 +1,9 @@
+{
+  "name": "bilibili-account-manager",
+  "version": "0.10.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "check": "node --check extension/dashboard.js && node --check extension/background.js && node --check extension/license.js && node --check extension/favorites.js && node --check extension/following-organizer.js && node --check extension/task-safety.js && node --check extension/incremental-baseline.js"
+  }
+}

@@ -1,6 +1,7 @@
 (() => {
-  const theme = localStorage.getItem("bili-cleaner-theme");
-  document.documentElement.dataset.theme = ["system", "light", "dark"].includes(theme)
-    ? theme
-    : "system";
+  const stored = localStorage.getItem("bili-cleaner-theme");
+  const migrated = stored === "light" || stored === "system" ? "paper" : stored;
+  document.documentElement.dataset.theme = ["dark", "matcha", "paper", "ink", "aurora", "porcelain", "amber", "terminal"].includes(migrated)
+    ? migrated
+    : "dark";
 })();

@@ -8,7 +8,10 @@ const BILI_ORIGINS = [
 const STORAGE_KEYS = {
   settings: "settings.v1",
   logs: "logs.v1",
-  snapshots: "snapshots.v1"
+  snapshots: "snapshots.v1",
+  scanTask: "scanTask.v1",
+  actionTask: "actionTask.v1",
+  cooldown: "taskSafety.cooldown.v1"
 };
 
 const DEFAULT_SETTINGS = {
@@ -55,6 +58,10 @@ const state = {
   stopRequested: false,
   logs: [],
   settings: { ...DEFAULT_SETTINGS },
+  safetySettings: { ...BiliTaskSafety.DEFAULTS },
+  cooldown: null,
+  scanTask: null,
+  actionTask: null,
   progress: {
     startedAt: null,
     target: null,
@@ -64,7 +71,9 @@ const state = {
     currentAccount: "",
     stage: "等待开始"
   },
-  progressTimer: null
+  progressTimer: null,
+  logPage: 0,
+  candidatePage: 0
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -77,9 +86,12 @@ const elements = {
   sessionAvatar: $("#sessionAvatar"),
   reconnectBtn: $("#reconnectBtn"),
   openBiliBtn: $("#openBiliBtn"),
-  tabs: $$(".tab"),
+  tabs: $$(".side-nav-item"),
   workspacePanel: $("#workspacePanel"),
   logsPanel: $("#logsPanel"),
+  favoritesPanel: $("#favoritesPanel"),
+  followingOrganizerPanel: $("#followingOrganizerPanel"),
+  settingsPanel: $("#settingsPanel"),
   modeTitle: $("#modeTitle"),
   followingFilters: $("#followingFilters"),
   fanFilters: $("#fanFilters"),
@@ -92,7 +104,6 @@ const elements = {
   customLimitWrap: $("#customLimitWrap"),
   customLimitInput: $("#customLimitInput"),
   skipCountInput: $("#skipCountInput"),
-  delayInput: $("#delayInput"),
   presetSelect: $("#presetSelect"),
   matchModeSelect: $("#matchModeSelect"),
   whitelistInput: $("#whitelistInput"),
@@ -121,6 +132,7 @@ const elements = {
   abnormalOnlyInput: $("#abnormalOnlyInput"),
   fanActionSelect: $("#fanActionSelect"),
   scanBtn: $("#scanBtn"),
+  restartScanBtn: $("#restartScanBtn"),
   stopBtn: $("#stopBtn"),
   resultTitle: $("#resultTitle"),
   resultSummary: $("#resultSummary"),
@@ -145,9 +157,19 @@ const elements = {
   exportBtn: $("#exportBtn"),
   executeBtn: $("#executeBtn"),
   selectionCount: $("#selectionCount"),
+  candidatePrevBtn: $("#candidatePrevBtn"),
+  candidateNextBtn: $("#candidateNextBtn"),
+  candidatePageText: $("#candidatePageText"),
   logList: $("#logList"),
   exportLogsBtn: $("#exportLogsBtn"),
+  exportDiagnosticBtn: $("#exportDiagnosticBtn"),
   clearLogsBtn: $("#clearLogsBtn"),
+  safetyIndicator: $("#safetyIndicator"),
+  safetyStatusText: $("#safetyStatusText"),
+  safetyProfileSelect: $("#safetyProfileSelect"),
+  safetyCooldownSelect: $("#safetyCooldownSelect"),
+  safetyProfileHint: $("#safetyProfileHint"),
+  saveSafetySettingsBtn: $("#saveSafetySettingsBtn"),
   toast: $("#toast")
 };
 
@@ -194,7 +216,7 @@ function showToast(message, isError = false) {
 }
 
 function setTheme(theme) {
-  const value = ["system", "light", "dark"].includes(theme) ? theme : "system";
+  const value = ["dark", "matcha", "paper", "ink", "aurora", "porcelain", "amber", "terminal"].includes(theme) ? theme : "dark";
   const changed = document.documentElement.dataset.theme !== value;
   document.documentElement.dataset.theme = value;
   localStorage.setItem("bili-cleaner-theme", value);
@@ -214,6 +236,40 @@ function setActivity(mode = null) {
   document.body.dataset.activity = mode || "";
 }
 
+function updateSafetyIndicator(label = "") {
+  const remaining = BiliTaskSafety.remainingCooldown(state.cooldown);
+  const cooling = remaining > 0;
+  elements.safetyIndicator.classList.toggle("is-cooling", cooling);
+  elements.safetyStatusText.textContent = cooling
+    ? `冷却中 · ${BiliTaskSafety.formatDuration(remaining)}`
+    : label || `${BiliTaskSafety.PROFILES[state.safetySettings.profile].label}模式 · 就绪`;
+}
+
+async function waitForSafePace(completedCount) {
+  const pacing = BiliTaskSafety.nextDelay(state.safetySettings, completedCount);
+  const deadline = Date.now() + pacing.delay;
+  while (!state.stopRequested && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    updateSafetyIndicator(pacing.rest ? `主动休息 · ${BiliTaskSafety.formatDuration(remaining)}` : "控制请求节奏");
+    await BiliTaskSafety.sleep(Math.min(500, remaining));
+  }
+  updateSafetyIndicator();
+}
+
+async function activateCooldown(error) {
+  state.cooldown = BiliTaskSafety.createCooldown(state.safetySettings, error?.message);
+  await writeStorage(STORAGE_KEYS.cooldown, state.cooldown);
+  updateSafetyIndicator();
+}
+
+function cooldownBlocked() {
+  const remaining = BiliTaskSafety.remainingCooldown(state.cooldown);
+  if (!remaining) return false;
+  showToast(`批量操作仍在冷却，请等待 ${BiliTaskSafety.formatDuration(remaining)}`, true);
+  updateSafetyIndicator();
+  return true;
+}
+
 const panelAnimations = new WeakMap();
 function replayPanelAnimation(element) {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
@@ -230,6 +286,46 @@ function replayPanelAnimation(element) {
   animation.addEventListener("cancel", () => panelAnimations.delete(element), { once: true });
 }
 
+function bindAnimatedDetails(details) {
+  const summary = details?.querySelector("summary");
+  if (!summary) return;
+  let animation = null;
+  summary.addEventListener("click", (event) => {
+    event.preventDefault();
+    animation?.cancel();
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduceMotion) {
+      details.open = !details.open;
+      return;
+    }
+    const opening = !details.open;
+    const startHeight = details.offsetHeight;
+    if (opening) {
+      details.open = true;
+    } else {
+      details.open = false;
+      const closedHeight = details.offsetHeight;
+      details.open = true;
+      details.dataset.closedHeight = String(closedHeight);
+    }
+    const endHeight = opening ? details.scrollHeight : Number(details.dataset.closedHeight);
+    details.classList.add("is-animating");
+    animation = details.animate([
+      { height: `${startHeight}px`, opacity: 1 },
+      { height: `${endHeight}px`, opacity: opening ? 1 : .86 }
+    ], {
+      duration: opening ? 420 : 360,
+      easing: opening ? "cubic-bezier(0.22, 1, 0.36, 1)" : "cubic-bezier(0.4, 0, 0.2, 1)"
+    });
+    animation.finished.then(() => {
+      if (!opening) details.open = false;
+      details.classList.remove("is-animating");
+      details.style.height = "";
+      animation = null;
+    }).catch(() => {});
+  });
+}
+
 async function readStorage(key, fallback) {
   const result = await chrome.storage.local.get(key);
   return result[key] ?? fallback;
@@ -243,6 +339,7 @@ async function addLog(type, message, detail = null, level = "info") {
   const entry = { id: crypto.randomUUID(), timestamp: Date.now(), type, message, detail, level };
   state.logs.unshift(entry);
   state.logs = state.logs.slice(0, 1000);
+  state.logPage = 0;
   await writeStorage(STORAGE_KEYS.logs, state.logs);
   if (state.tab === "logs") renderLogs();
 }
@@ -253,7 +350,7 @@ function readSettingsFromForm() {
     scanLimit: elements.scanLimitSelect.value,
     customLimit: clampNumber(elements.customLimitInput.value, 1, 50000, 1000),
     skipCount: clampNumber(elements.skipCountInput.value, 0, 50000, 0),
-    delay: clampNumber(elements.delayInput.value, 800, 30000, 1600),
+    delay: DEFAULT_SETTINGS.delay,
     preset: elements.presetSelect.value,
     matchMode: elements.matchModeSelect.value,
     whitelist: elements.whitelistInput.value.trim(),
@@ -288,7 +385,6 @@ function writeSettingsToForm(settings) {
   elements.customLimitInput.value = settings.customLimit;
   elements.skipCountInput.value = settings.skipCount;
   elements.customLimitWrap.classList.toggle("is-hidden", elements.scanLimitSelect.value !== "custom");
-  elements.delayInput.value = settings.delay;
   elements.presetSelect.value = settings.preset;
   elements.matchModeSelect.value = settings.matchMode;
   elements.whitelistInput.value = settings.whitelist;
@@ -316,7 +412,6 @@ function writeSettingsToForm(settings) {
   elements.ratioMinInput.value = settings.ratioMin;
   elements.abnormalOnlyInput.checked = settings.abnormalOnly;
   const hasAdvancedSettings = settings.skipCount > 0
-    || settings.delay !== DEFAULT_SETTINGS.delay
     || settings.matchMode !== "all"
     || Boolean(settings.whitelist)
     || settings.unknownPolicy !== "exclude"
@@ -714,56 +809,111 @@ async function fillFollowingStats(items, target, batch) {
   return results;
 }
 
-async function scan() {
+function scanLimitFromSettings(settings) {
+  if (settings.scanLimit === "all") return Number.POSITIVE_INFINITY;
+  return settings.scanLimit === "custom" ? settings.customLimit : Number(settings.scanLimit);
+}
+
+async function persistScanTask() {
+  if (!state.scanTask) return;
+  state.scanTask.scannedCount = state.scannedCount;
+  state.scanTask.totalCount = state.totalCount;
+  state.scanTask.candidates = state.items.map((item) => ({ ...item }));
+  state.scanTask.progress = { ...state.progress };
+  state.scanTask.updatedAt = Date.now();
+  await writeStorage(STORAGE_KEYS.scanTask, state.scanTask);
+}
+
+function hydrateScanTask(task) {
+  state.scanTask = task;
+  state.tab = task.mode === "fans" ? "fans" : "following";
+  state.settings = { ...DEFAULT_SETTINGS, ...(task.settings || {}) };
+  state.items = (task.candidates || []).map((item) => ({ ...item }));
+  state.scannedCount = Number(task.scannedCount || 0);
+  state.totalCount = Number(task.totalCount || 0);
+  state.progress = { ...state.progress, ...(task.progress || {}), stage: "已暂停，可继续扫描" };
+  writeSettingsToForm(state.settings);
+}
+
+async function scan(forceRestart = false) {
   if (state.running) return;
   if (!state.session && !(await connectToBili())) return;
-  await saveSettings();
+
+  const requestedKind = state.tab === "fans" ? "fans" : "following";
+  const resumable = !forceRestart && state.scanTask
+    && ["running", "paused"].includes(state.scanTask.status)
+    && state.scanTask.mode === requestedKind
+    && String(state.scanTask.accountMid) === String(state.session.mid);
+
+  if (forceRestart && state.scanTask?.status === "paused") {
+    const scanned = Number(state.scanTask.scannedCount || 0);
+    if (!confirm(`重新开始扫描吗？\n\n当前已扫描 ${scanned} 个账号，保存的扫描游标将被清除，并按现在的筛选条件从头扫描。`)) return;
+  } else if (!resumable && state.scanTask?.status === "paused") {
+    const oldName = state.scanTask.mode === "fans" ? "粉丝" : "关注";
+    if (!confirm(`当前还有一个暂停的${oldName}扫描。开始新扫描会结束该任务，是否继续？`)) return;
+  }
+
+  if (resumable) {
+    hydrateScanTask(state.scanTask);
+  } else {
+    await saveSettings();
+    const pageSize = 50;
+    const skipCount = state.settings.skipCount;
+    state.items = [];
+    state.scannedCount = 0;
+    state.totalCount = 0;
+    state.progress = {
+      startedAt: Date.now(), target: null, batch: 0, enriched: 0, failed: 0,
+      currentAccount: "", stage: "准备扫描"
+    };
+    state.scanTask = {
+      id: `scan-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
+      createdAt: Date.now(),
+      accountMid: state.session.mid,
+      mode: requestedKind,
+      status: "running",
+      settings: { ...state.settings },
+      pageSize,
+      nextPage: Math.floor(skipCount / pageSize) + 1,
+      nextOffset: skipCount % pageSize,
+      processedMids: [],
+      candidates: []
+    };
+  }
 
   state.running = true;
   setActivity("scan");
   state.stopRequested = false;
-  state.items = [];
-  state.scannedCount = 0;
-  state.totalCount = 0;
-  state.progress = {
-    startedAt: Date.now(),
-    target: null,
-    batch: 0,
-    enriched: 0,
-    failed: 0,
-    currentAccount: "",
-    stage: "准备扫描"
-  };
+  state.scanTask.status = "running";
   clearInterval(state.progressTimer);
   state.progressTimer = setInterval(renderProgressDetails, 1000);
   updateControls();
   renderCandidates();
+  await persistScanTask();
 
-  const kind = state.tab === "fans" ? "fans" : "following";
-  const pageSize = 50;
+  const kind = state.scanTask.mode;
+  const pageSize = state.scanTask.pageSize || 50;
   const skipCount = state.settings.skipCount;
-  const scanLimit = state.settings.scanLimit === "all"
-    ? Number.POSITIVE_INFINITY
-    : state.settings.scanLimit === "custom"
-      ? state.settings.customLimit
-      : Number(state.settings.scanLimit);
-  const startPage = Math.floor(skipCount / pageSize) + 1;
-  const offsetInFirstPage = skipCount % pageSize;
-  const unique = new Map();
-  let reachedEnd = false;
+  const scanLimit = scanLimitFromSettings(state.settings);
+  const firstPage = Math.floor(skipCount / pageSize) + 1;
+  const unique = new Map(state.items.map((item) => [String(item.mid), item]));
+  const processedMids = new Set((state.scanTask.processedMids || []).map(String));
+  let reachedEnd = Boolean(state.scanTask.reachedEnd);
+  let failedError = null;
 
-  await addLog("扫描", `开始扫描${kind === "fans" ? "粉丝" : "关注"}列表`, { settings: state.settings });
+  await addLog("扫描", `${resumable ? "继续" : "开始"}扫描${kind === "fans" ? "粉丝" : "关注"}列表`, {
+    taskId: state.scanTask.id,
+    scannedCount: state.scannedCount,
+    nextPage: state.scanTask.nextPage
+  });
 
   try {
-    for (let page = startPage; !state.stopRequested && state.scannedCount < scanLimit; page += 1) {
+    for (let page = state.scanTask.nextPage; !state.stopRequested && state.scannedCount < scanLimit; page += 1) {
       const target = Number.isFinite(scanLimit) ? scanLimit : Math.max(state.totalCount - skipCount, 1);
-      const batch = page - startPage + 1;
+      const batch = page - firstPage + 1;
+      const resumeOffset = state.scanTask.nextPage === page ? Number(state.scanTask.nextOffset || 0) : 0;
       updateProgress(state.scannedCount, target, `正在读取账号 ${state.scannedCount + 1} 起`, { stage: "读取关系列表", batch });
-      const result = await sendToBili("getRelationsPage", {
-        kind,
-        page,
-        pageSize
-      });
+      const result = await sendToBili("getRelationsPage", { kind, page, pageSize });
 
       state.totalCount = result.total;
       if (!result.list.length) {
@@ -772,99 +922,102 @@ async function scan() {
       }
 
       const remaining = Number.isFinite(scanLimit) ? Math.max(0, scanLimit - state.scannedCount) : result.list.length;
-      let pageItems = (page === startPage ? result.list.slice(offsetInFirstPage) : result.list).slice(0, remaining);
+      let pageItems = result.list.slice(resumeOffset).slice(0, remaining);
       if (kind === "following" && !state.settings.detailLookup) {
         pageItems = await fillFollowingStats(pageItems, target, batch);
       }
-      for (const rawItem of pageItems) {
+
+      for (let itemIndex = 0; itemIndex < pageItems.length; itemIndex += 1) {
         if (state.stopRequested || state.scannedCount >= scanLimit) break;
-        let item = rawItem;
+        let item = pageItems[itemIndex];
+        const mid = String(item.mid);
+        state.scanTask.nextPage = page;
+        state.scanTask.nextOffset = resumeOffset + itemIndex;
+        if (processedMids.has(mid)) {
+          state.scanTask.nextOffset += 1;
+          continue;
+        }
         updateProgress(state.scannedCount, target, `正在检查：${item.name}`, {
-          stage: "应用筛选规则",
-          batch,
-          currentAccount: item.name
+          stage: "应用筛选规则", batch, currentAccount: item.name
         });
         await sleep(0);
         if (state.settings.detailLookup) {
           try {
             updateProgress(state.scannedCount, target, `正在补查：${item.name}`, {
-              stage: "公开资料补查",
-              batch,
-              currentAccount: item.name
+              stage: "公开资料补查", batch, currentAccount: item.name
             });
             const detail = await sendToBili("getAccountDetail", { mid: item.mid });
-            item = {
-              ...item,
-              ...detail,
-              follower: detail.follower ?? item.follower,
-              following: detail.following ?? item.following
-            };
+            item = { ...item, ...detail, follower: detail.follower ?? item.follower, following: detail.following ?? item.following };
             state.progress.enriched += 1;
             await sleep(300);
           } catch (error) {
-            item = {
-              ...item,
-              activityKnown: false,
-              lastPostAt: null,
-              neverPosted: null,
-              isAbnormal: null,
-              detailError: error.message
-            };
+            item = { ...item, activityKnown: false, lastPostAt: null, neverPosted: null, isAbnormal: null, detailError: error.message };
             state.progress.failed += 1;
             await addLog("补查", `${item.name} 的公开资料读取失败`, { mid: item.mid, error: error.message }, "error");
           }
         }
 
-        const assessed = kind === "fans"
-          ? candidateFromFan(item, state.settings)
-          : candidateFromFollowing(item, state.settings);
-        unique.set(assessed.mid, assessed);
+        const assessed = kind === "fans" ? candidateFromFan(item, state.settings) : candidateFromFollowing(item, state.settings);
+        if (assessed.candidate) unique.set(mid, assessed);
+        processedMids.add(mid);
         state.scannedCount += 1;
+        state.scanTask.nextOffset = resumeOffset + itemIndex + 1;
+        state.scanTask.processedMids = [...processedMids];
+        state.items = [...unique.values()];
+        if (state.scannedCount % 5 === 0) await persistScanTask();
       }
 
-      state.items = [...unique.values()].filter((item) => item.candidate);
+      state.items = [...unique.values()];
       renderCandidates();
       const effectiveTarget = Number.isFinite(scanLimit) ? Math.min(scanLimit, Math.max(result.total - skipCount, 0)) : Math.max(result.total - skipCount, 1);
       updateProgress(state.scannedCount, effectiveTarget, `已扫描 ${state.scannedCount} 个账号`, { stage: "筛选候选", batch });
 
+      if (state.scanTask.nextOffset >= result.list.length) {
+        state.scanTask.nextPage = page + 1;
+        state.scanTask.nextOffset = 0;
+      }
       if (page * pageSize >= result.total) {
         reachedEnd = true;
         break;
       }
-      await sleep(500);
+      await persistScanTask();
+      if (!state.stopRequested) await sleep(500);
     }
+  } catch (error) {
+    failedError = error;
+    state.progress.stage = `扫描暂停：${error.message}`;
+    await addLog("扫描", error.message, { code: error.code, taskId: state.scanTask.id }, "error");
+    showToast(`扫描已暂停：${error.message}`, true);
+    if (error.code === -101 || /登录/.test(error.message)) await connectToBili();
+  } finally {
+    const paused = state.stopRequested || Boolean(failedError);
+    state.scanTask.status = paused ? "paused" : "completed";
+    state.scanTask.reachedEnd = reachedEnd;
+    state.scanTask.completedAt = paused ? null : Date.now();
+    await persistScanTask();
 
     const snapshot = {
-      id: crypto.randomUUID(),
-      timestamp: Date.now(),
+      id: state.scanTask.id,
+      timestamp: state.scanTask.createdAt,
+      updatedAt: Date.now(),
       mode: kind,
       accountMid: state.session.mid,
       scannedCount: state.scannedCount,
       totalCount: state.totalCount,
       reachedEnd,
+      paused,
       settings: state.settings,
       candidates: state.items.map(({ selected, ...item }) => item)
     };
     const snapshots = await readStorage(STORAGE_KEYS.snapshots, []);
-    await writeStorage(STORAGE_KEYS.snapshots, [snapshot, ...snapshots].slice(0, 10));
-    await addLog("扫描", `扫描完成：${state.scannedCount} 个账号，${state.items.length} 个候选`, {
-      mode: kind,
-      stopped: state.stopRequested,
-      reachedEnd
+    await writeStorage(STORAGE_KEYS.snapshots, [snapshot, ...snapshots.filter((item) => item.id !== snapshot.id)].slice(0, 10));
+    await addLog("扫描", `扫描${paused ? "暂停" : "完成"}：${state.scannedCount} 个账号，${state.items.length} 个候选`, {
+      mode: kind, taskId: state.scanTask.id, stopped: paused, reachedEnd
     });
-    const completedTarget = state.stopRequested
-      ? (state.progress.target || Math.max(state.scannedCount, 1))
-      : Math.max(state.scannedCount, 1);
-    updateProgress(state.scannedCount, completedTarget, state.stopRequested ? "扫描已暂停" : "扫描完成", {
-      stage: state.stopRequested ? "已暂停，结果已保存" : "扫描与筛选完成"
+    const completedTarget = paused ? (state.progress.target || Math.max(state.scannedCount, 1)) : Math.max(state.scannedCount, 1);
+    updateProgress(state.scannedCount, completedTarget, paused ? "扫描已暂停" : "扫描完成", {
+      stage: paused ? "已保存游标，可继续扫描" : "扫描与筛选完成"
     });
-    showToast(state.stopRequested ? "扫描已暂停，当前结果已保存" : `扫描完成，发现 ${state.items.length} 个候选`);
-  } catch (error) {
-    state.progress.stage = `扫描失败：${error.message}`;
-    await addLog("扫描", error.message, { code: error.code }, "error");
-    showToast(error.message, true);
-    if (error.code === -101 || /登录/.test(error.message)) await connectToBili();
-  } finally {
     state.running = false;
     setActivity();
     clearInterval(state.progressTimer);
@@ -872,6 +1025,7 @@ async function scan() {
     updateControls();
     renderCandidates();
     hideProgressSoon();
+    if (!failedError) showToast(paused ? "扫描已暂停，可从当前位置继续" : `扫描完成，发现 ${state.items.length} 个候选`);
   }
 }
 
@@ -886,6 +1040,10 @@ function renderCandidates() {
   elements.candidateBody.replaceChildren();
 
   if (state.items.length === 0) {
+    state.candidatePage = 0;
+    elements.candidatePrevBtn.disabled = true;
+    elements.candidateNextBtn.disabled = true;
+    elements.candidatePageText.textContent = "第 1 / 1 页";
     const row = document.createElement("tr");
     row.className = "empty-row";
     const cell = document.createElement("td");
@@ -894,7 +1052,14 @@ function renderCandidates() {
     row.appendChild(cell);
     elements.candidateBody.appendChild(row);
   } else {
-    for (const item of state.items) {
+    const pageSize = 100;
+    const pageCount = Math.ceil(state.items.length / pageSize);
+    state.candidatePage = Math.min(state.candidatePage, pageCount - 1);
+    const pageItems = state.items.slice(state.candidatePage * pageSize, (state.candidatePage + 1) * pageSize);
+    elements.candidatePrevBtn.disabled = state.running || state.candidatePage === 0;
+    elements.candidateNextBtn.disabled = state.running || state.candidatePage >= pageCount - 1;
+    elements.candidatePageText.textContent = `第 ${state.candidatePage + 1} / ${pageCount} 页 · 共 ${state.items.length} 项`;
+    for (const item of pageItems) {
       const row = document.createElement("tr");
       row.dataset.mid = item.mid;
       const checkCell = document.createElement("td");
@@ -960,16 +1125,36 @@ function selectedItems() {
   return state.items.filter((item) => item.selected && item.status !== "已验证生效");
 }
 
+function selectionBelongsToActionTask(task, items = selectedItems()) {
+  if (!task || !Array.isArray(task.items) || !items.length) return false;
+  const taskMids = new Set(task.items.map((item) => String(item.mid)));
+  return items.every((item) => taskMids.has(String(item.mid)));
+}
+
 function updateControls() {
   const connected = Boolean(state.session);
   const count = selectedItems().length;
   const hasItems = state.items.length > 0;
+  const cleanerMode = state.tab === "fans" ? "fans" : "following";
+  const canResumeScan = state.scanTask
+    && state.scanTask.status === "paused"
+    && state.scanTask.mode === cleanerMode
+    && (!state.session?.mid || String(state.scanTask.accountMid) === String(state.session.mid));
+  const canResumeAction = state.actionTask
+    && state.actionTask.status === "paused"
+    && state.actionTask.mode === state.tab
+    && selectionBelongsToActionTask(state.actionTask)
+    && (!state.session?.mid || String(state.actionTask.accountMid) === String(state.session.mid));
   elements.scanBtn.disabled = state.running || !connected || state.tab === "logs";
+  elements.scanBtn.textContent = canResumeScan ? "继续扫描" : state.scannedCount ? "重新扫描" : "开始扫描";
+  elements.restartScanBtn.classList.toggle("is-hidden", !canResumeScan);
+  elements.restartScanBtn.disabled = state.running || !connected;
   elements.stopBtn.disabled = !state.running;
   elements.selectAllBtn.disabled = state.running || !hasItems;
   elements.clearSelectionBtn.disabled = state.running || count === 0;
   elements.exportBtn.disabled = !hasItems;
   elements.executeBtn.disabled = state.running || count === 0 || count > 50 || !connected;
+  elements.executeBtn.textContent = canResumeAction ? "继续任务" : "执行已选操作";
   elements.selectionCount.textContent = count > 50 ? `已选择 ${count} 项（单批上限 50）` : `已选择 ${count} 项`;
 }
 
@@ -981,45 +1166,83 @@ function chooseAll(value) {
 }
 
 async function executeSelected() {
-  const items = selectedItems();
+  let items = selectedItems();
   if (!items.length || items.length > 50 || state.running) return;
+  if (cooldownBlocked()) return;
 
   const isFans = state.tab === "fans";
   const action = isFans ? elements.fanActionSelect.value : "unfollow";
   const actionLabel = action === "unfollow" ? "取消关注" : action === "block" ? "加入黑名单" : "移除粉丝";
-  const confirmPhrase = `确认${actionLabel}${items.length}`;
-  const warning = "该操作会立即修改你的 B站关系，并在提交后重新验证状态。";
-  const typed = prompt(`${warning}\n\n将对 ${items.length} 个账号执行“${actionLabel}”。\n请输入：${confirmPhrase}`);
-  if (typed !== confirmPhrase) {
-    showToast("确认短语不匹配，已取消执行", true);
-    return;
+  const activeTask = state.actionTask
+    && ["running", "paused"].includes(state.actionTask.status)
+    && state.actionTask.mode === state.tab
+    && String(state.actionTask.accountMid) === String(state.session.mid);
+  const resumable = activeTask
+    && state.actionTask.action === action
+    && selectionBelongsToActionTask(state.actionTask, items);
+
+  if (activeTask && !resumable) {
+    if (!confirm(`当前还有一个暂停的“${state.actionTask.actionLabel}”任务。开始新的清理任务会结束该任务，是否继续？`)) return;
   }
 
-  await saveSettings();
-  const backup = {
-    id: crypto.randomUUID(),
-    timestamp: Date.now(),
-    type: "pre-action-backup",
-    accountMid: state.session.mid,
-    action,
-    items: items.map((item) => ({ mid: item.mid, name: item.name, reasons: item.reasons }))
-  };
-  const snapshots = await readStorage(STORAGE_KEYS.snapshots, []);
-  await writeStorage(STORAGE_KEYS.snapshots, [backup, ...snapshots].slice(0, 10));
-  await addLog("备份", `已在扩展内保存本次操作前快照（${items.length} 个账号）`, { backupId: backup.id, action });
+  if (resumable) {
+    if (!confirm(`继续任务 #${state.actionTask.id.slice(0, 8)}？\n\n将重试当前选中的 ${items.length} 项，已经验证生效的项目不会重复操作。`)) return;
+    const selectedMids = new Set(items.map((item) => String(item.mid)));
+    state.actionTask.items.forEach((item) => {
+      item.selected = item.status !== "已验证生效" && selectedMids.has(String(item.mid));
+      if (item.selected) item.status = "等待执行";
+    });
+    items = state.items.filter((item) => selectedMids.has(String(item.mid)) && item.status !== "已验证生效");
+  } else {
+    const profile = BiliTaskSafety.PROFILES[state.safetySettings.profile];
+    const warning = `执行前检查\n· B站连接：正常\n· 待处理：${items.length} 项\n· 执行节奏：${profile.label}模式（自动间隔与休息）\n· 恢复保障：逐项保存状态，刷新后可恢复\n\n该操作会立即修改你的 B站关系，并在提交后重新验证状态。`;
+    if (!confirm(`${warning}\n\n确认对 ${items.length} 个账号执行“${actionLabel}”吗？`)) return;
+
+    await saveSettings();
+    const backup = {
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+      type: "pre-action-backup",
+      accountMid: state.session.mid,
+      action,
+      items: items.map((item) => ({ mid: item.mid, name: item.name, reasons: item.reasons }))
+    };
+    const snapshots = await readStorage(STORAGE_KEYS.snapshots, []);
+    await writeStorage(STORAGE_KEYS.snapshots, [backup, ...snapshots].slice(0, 10));
+    await addLog("备份", `已在扩展内保存本次操作前快照（${items.length} 个账号）`, { backupId: backup.id, action });
+
+    state.actionTask = {
+      id: backup.id,
+      createdAt: backup.timestamp,
+      accountMid: state.session.mid,
+      mode: state.tab,
+      action,
+      actionLabel,
+      status: "running",
+      items: items.map((item) => ({ ...item, status: "等待执行", selected: true }))
+    };
+  }
+  state.actionTask.status = "running";
+  state.actionTask.updatedAt = Date.now();
+  await writeStorage(STORAGE_KEYS.actionTask, state.actionTask);
 
   state.running = true;
   setActivity("action");
   state.stopRequested = false;
   updateControls();
-  await addLog("执行", `开始${actionLabel} ${items.length} 个账号`, { action, count: items.length });
+  await addLog("执行", `${resumable ? "继续" : "开始"}${actionLabel} ${items.length} 个账号`, { action, count: items.length, taskId: state.actionTask.id });
 
-  let success = 0;
-  let failed = 0;
-  let unverified = 0;
+  const counts = () => state.actionTask.items.reduce((result, item) => {
+    if (item.status === "已验证生效") result.success += 1;
+    else if (item.status === "失败" || item.status === "未生效") result.failed += 1;
+    else if (item.status === "待确认") result.unverified += 1;
+    return result;
+  }, { success: 0, failed: 0, unverified: 0 });
   try {
     for (let index = 0; index < items.length && !state.stopRequested; index += 1) {
       const item = items[index];
+      const taskItem = state.actionTask.items.find((entry) => String(entry.mid) === String(item.mid));
+      if (taskItem && taskItem.status === "已验证生效") continue;
       item.status = "执行中";
       renderCandidates();
       updateProgress(index, items.length, `${actionLabel}：${item.name}`, { stage: "执行关系操作", batch: index + 1, updateTarget: false });
@@ -1029,41 +1252,52 @@ async function executeSelected() {
           item.status = "已验证生效";
           item.statusDetail = result.message;
           item.selected = false;
-          success += 1;
+          if (taskItem) Object.assign(taskItem, { status: item.status, statusDetail: item.statusDetail, selected: false });
           await addLog("执行", `${actionLabel}成功并已验证：${item.name}`, { mid: item.mid, action, relation: result.relation });
         } else if (result.apiAccepted && !result.verified) {
           item.status = "待确认";
-          item.statusDetail = `${result.message}${result.code != null ? `（错误码 ${result.code}）` : ""}`;
-          unverified += 1;
+          item.statusDetail = result.message;
+          if (taskItem) Object.assign(taskItem, { status: item.status, statusDetail: item.statusDetail });
           await addLog("验证", `${item.name}：${result.message}`, { mid: item.mid, action, code: result.code }, "error");
         } else {
           item.status = "未生效";
-          item.statusDetail = `${result.message}${result.code != null ? `（错误码 ${result.code}）` : ""}`;
-          failed += 1;
+          item.statusDetail = result.message;
+          if (taskItem) Object.assign(taskItem, { status: item.status, statusDetail: item.statusDetail });
           await addLog("验证", `${actionLabel}未生效：${item.name} · ${result.message}`, { mid: item.mid, action, relation: result.relation }, "error");
         }
       } catch (error) {
         item.status = "失败";
-        item.statusDetail = `${error.message}${error.code != null ? `（错误码 ${error.code}）` : ""}`;
-        failed += 1;
+        item.statusDetail = error.message;
+        if (taskItem) Object.assign(taskItem, { status: item.status, statusDetail: item.statusDetail });
         await addLog("执行", `${actionLabel}失败：${item.name} · ${error.message}`, { mid: item.mid, action, code: error.code }, "error");
-        if (error.code === -352 || error.code === -412 || /频繁|风控/.test(error.message)) {
+        if (BiliTaskSafety.isRiskError(error)) {
           state.stopRequested = true;
+          await activateCooldown(error);
           showToast("检测到频控或风控，任务已自动暂停", true);
         }
       }
+      state.actionTask.status = state.stopRequested ? "paused" : "running";
+      state.actionTask.updatedAt = Date.now();
+      await writeStorage(STORAGE_KEYS.actionTask, state.actionTask);
       renderCandidates();
-      updateProgress(index + 1, items.length, `已生效 ${success} · 未生效 ${failed} · 待确认 ${unverified}`, { stage: "回查关系状态", batch: index + 1, updateTarget: false });
-      if (!state.stopRequested && index < items.length - 1) await sleep(state.settings.delay);
+      const current = counts();
+      updateProgress(index + 1, items.length, `累计生效 ${current.success} · 未生效 ${current.failed} · 待确认 ${current.unverified}`, { stage: "回查关系状态", batch: index + 1, updateTarget: false });
+      if (!state.stopRequested && index < items.length - 1) await waitForSafePace(index + 1);
     }
   } finally {
     state.running = false;
+    const finalCounts = counts();
+    const hasRemaining = state.actionTask.items.some((item) => item.status !== "已验证生效");
+    state.actionTask.status = state.stopRequested || hasRemaining ? "paused" : "completed";
+    state.actionTask.completedAt = state.actionTask.status === "completed" ? Date.now() : null;
+    state.actionTask.updatedAt = Date.now();
+    await writeStorage(STORAGE_KEYS.actionTask, state.actionTask);
     setActivity();
-    await addLog("执行", `任务结束：已生效 ${success}，未生效 ${failed}，待确认 ${unverified}${state.stopRequested ? "，已暂停" : ""}`, { action });
+    await addLog("执行", `任务${state.actionTask.status === "paused" ? "暂停" : "完成"}：累计生效 ${finalCounts.success}，未生效 ${finalCounts.failed}，待确认 ${finalCounts.unverified}`, { action, taskId: state.actionTask.id });
     renderCandidates();
     updateControls();
     hideProgressSoon();
-    showToast(`任务结束：已生效 ${success}，未生效 ${failed}，待确认 ${unverified}`, failed > 0 || unverified > 0);
+    showToast(`任务${state.actionTask.status === "paused" ? "已暂停，可继续" : "已完成"}：累计生效 ${finalCounts.success}，未生效 ${finalCounts.failed}，待确认 ${finalCounts.unverified}`, finalCounts.failed > 0 || finalCounts.unverified > 0);
   }
 }
 
@@ -1089,13 +1323,107 @@ function exportSnapshot() {
   });
 }
 
+async function exportDiagnostic() {
+  const stored = await chrome.storage.local.get([
+    STORAGE_KEYS.settings,
+    STORAGE_KEYS.scanTask,
+    STORAGE_KEYS.actionTask,
+    STORAGE_KEYS.cooldown,
+    "favorites.snapshots.v1",
+    "followingOrganizer.snapshots.v1"
+  ]);
+  const manifest = chrome.runtime.getManifest();
+  const cleanerSettings = { ...(stored[STORAGE_KEYS.settings] || {}) };
+  downloadJson(`bili-diagnostic-${Date.now()}.json`, {
+    exportedAt: new Date().toISOString(),
+    extension: { name: manifest.name, version: manifest.version, userAgent: navigator.userAgent },
+    connection: { connected: Boolean(state.session), accountMidSuffix: state.session?.mid ? String(state.session.mid).slice(-4) : null },
+    safety: { settings: state.safetySettings, cooldown: stored[STORAGE_KEYS.cooldown] || null },
+    cleaner: {
+      settings: cleanerSettings,
+      activeScan: stored[STORAGE_KEYS.scanTask] || null,
+      activeAction: stored[STORAGE_KEYS.actionTask] || null
+    },
+    favorites: (stored["favorites.snapshots.v1"] || []).slice(0, 5),
+    followingOrganizer: (stored["followingOrganizer.snapshots.v1"] || []).slice(0, 5),
+    recentLogs: state.logs.slice(0, 200)
+  });
+  showToast("诊断信息已导出，文件中不包含 AI 密钥");
+}
+
+function showCleanerMode(mode) {
+  const fans = mode === "fans";
+  state.tab = fans ? "fans" : "following";
+  elements.tabs.forEach((button) => button.classList.toggle("is-active", button.dataset.tab === state.tab));
+  elements.workspacePanel.classList.remove("is-hidden");
+  elements.logsPanel.classList.add("is-hidden");
+  elements.favoritesPanel.classList.add("is-hidden");
+  elements.followingOrganizerPanel.classList.add("is-hidden");
+  elements.settingsPanel.classList.add("is-hidden");
+  elements.modeTitle.textContent = fans ? "粉丝清理" : "关注清理";
+  elements.followingFilters.classList.toggle("is-hidden", fans);
+  elements.fanFilters.classList.toggle("is-hidden", !fans);
+  elements.followingAdvancedFilters.classList.toggle("is-hidden", fans);
+  elements.fanAdvancedFilters.classList.toggle("is-hidden", !fans);
+  elements.fanActionWrap.classList.toggle("is-hidden", !fans);
+  elements.metricHeader.textContent = fans ? "风险分" : "粉丝数";
+}
+
+function hydrateActionTask(task) {
+  state.actionTask = task;
+  showCleanerMode(task.mode);
+  state.items = task.items.map((item) => ({ ...item, selected: item.status !== "已验证生效" }));
+  state.scannedCount = state.items.length;
+  state.totalCount = state.items.length;
+  state.stopRequested = false;
+  if (state.tab === "fans" && task.action) elements.fanActionSelect.value = task.action;
+  renderCandidates();
+}
+
+async function restoreScanTask(savedTask = null) {
+  const task = savedTask || await readStorage(STORAGE_KEYS.scanTask, null);
+  if (!task || !["running", "paused"].includes(task.status) || !Array.isArray(task.candidates)) return false;
+  if (task.accountMid && state.session?.mid && String(task.accountMid) !== String(state.session.mid)) return false;
+  if (task.status === "running") {
+    task.status = "paused";
+    task.updatedAt = Date.now();
+    await writeStorage(STORAGE_KEYS.scanTask, task);
+  }
+  hydrateScanTask(task);
+  showCleanerMode(task.mode);
+  renderCandidates();
+  showToast("已恢复上次暂停的扫描，可从保存的位置继续");
+  return true;
+}
+
+async function restoreActionTask(savedTask = null) {
+  const task = savedTask || await readStorage(STORAGE_KEYS.actionTask, null);
+  if (!task || !["running", "paused"].includes(task.status) || !Array.isArray(task.items)) return false;
+  if (task.accountMid && state.session?.mid && String(task.accountMid) !== String(state.session.mid)) return false;
+  if (task.status === "running") {
+    task.status = "paused";
+    task.updatedAt = Date.now();
+    await writeStorage(STORAGE_KEYS.actionTask, task);
+  }
+  hydrateActionTask(task);
+  showToast("已恢复上次暂停的清理任务，可选择剩余项目继续执行");
+  return true;
+}
+
 function renderLogs() {
   elements.logList.replaceChildren();
   if (!state.logs.length) {
-    elements.logList.appendChild(createText("p", "muted", "尚无操作日志。"));
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.append(createText("span", "empty-state-icon", "≡"), createText("strong", "", "还没有操作记录"), createText("p", "muted", "完成扫描或执行任务后，记录会显示在这里。"));
+    elements.logList.appendChild(empty);
     return;
   }
-  for (const entry of state.logs) {
+  const pageSize = 50;
+  const pageCount = Math.ceil(state.logs.length / pageSize);
+  state.logPage = Math.min(state.logPage, pageCount - 1);
+  const pageLogs = state.logs.slice(state.logPage * pageSize, (state.logPage + 1) * pageSize);
+  for (const entry of pageLogs) {
     const row = document.createElement("div");
     row.className = "log-entry";
     row.append(
@@ -1105,6 +1433,16 @@ function renderLogs() {
     );
     elements.logList.appendChild(row);
   }
+  const pager = document.createElement("div");
+  pager.className = "history-pager log-pager";
+  const previous = createText("button", "button button-ghost", "上一页");
+  const next = createText("button", "button button-ghost", "下一页");
+  previous.disabled = state.logPage === 0;
+  next.disabled = state.logPage >= pageCount - 1;
+  previous.addEventListener("click", () => { state.logPage -= 1; renderLogs(); });
+  next.addEventListener("click", () => { state.logPage += 1; renderLogs(); });
+  pager.append(previous, createText("span", "", `第 ${state.logPage + 1} / ${pageCount} 页 · 共 ${state.logs.length} 条`), next);
+  elements.logList.appendChild(pager);
 }
 
 function switchTab(tab) {
@@ -1116,31 +1454,66 @@ function switchTab(tab) {
   state.tab = tab;
   elements.tabs.forEach((button) => button.classList.toggle("is-active", button.dataset.tab === tab));
   const logs = tab === "logs";
-  elements.workspacePanel.classList.toggle("is-hidden", logs);
+  const favorites = tab === "favorites";
+  const followingOrganizer = tab === "following-organizer";
+  const settings = tab === "settings";
+  elements.workspacePanel.classList.toggle("is-hidden", logs || favorites || followingOrganizer || settings);
   elements.logsPanel.classList.toggle("is-hidden", !logs);
+  elements.favoritesPanel.classList.toggle("is-hidden", !favorites);
+  elements.followingOrganizerPanel.classList.toggle("is-hidden", !followingOrganizer);
+  elements.settingsPanel.classList.toggle("is-hidden", !settings);
+  if (settings) {
+    replayPanelAnimation(elements.settingsPanel);
+    window.dispatchEvent(new CustomEvent("settings:shown"));
+    return;
+  }
   if (logs) {
     renderLogs();
     replayPanelAnimation(elements.logsPanel);
     return;
   }
+  if (favorites) {
+    replayPanelAnimation(elements.favoritesPanel);
+    window.dispatchEvent(new CustomEvent("favorites:shown"));
+    return;
+  }
+  if (followingOrganizer) {
+    replayPanelAnimation(elements.followingOrganizerPanel);
+    window.dispatchEvent(new CustomEvent("following-organizer:shown"));
+    return;
+  }
 
-  const fans = tab === "fans";
-  elements.modeTitle.textContent = fans ? "粉丝清理" : "关注清理";
-  elements.followingFilters.classList.toggle("is-hidden", fans);
-  elements.fanFilters.classList.toggle("is-hidden", !fans);
-  elements.followingAdvancedFilters.classList.toggle("is-hidden", fans);
-  elements.fanAdvancedFilters.classList.toggle("is-hidden", !fans);
-  elements.fanActionWrap.classList.toggle("is-hidden", !fans);
-  elements.metricHeader.textContent = fans ? "风险分" : "粉丝数";
-  state.items = [];
-  state.scannedCount = 0;
-  state.totalCount = 0;
+  showCleanerMode(tab);
+  const resumableAction = state.actionTask
+    && state.actionTask.status === "paused"
+    && state.actionTask.mode === tab
+    && (!state.session?.mid || String(state.actionTask.accountMid) === String(state.session.mid));
+  const resumableScan = state.scanTask
+    && state.scanTask.status === "paused"
+    && state.scanTask.mode === tab
+    && (!state.session?.mid || String(state.scanTask.accountMid) === String(state.session.mid));
+  if (resumableAction) {
+    hydrateActionTask(state.actionTask);
+  } else if (resumableScan) {
+    hydrateScanTask(state.scanTask);
+  } else {
+    state.items = [];
+    state.scannedCount = 0;
+    state.totalCount = 0;
+  }
   renderCandidates();
   replayPanelAnimation(elements.workspacePanel);
 }
 
 function bindEvents() {
+  bindAnimatedDetails(elements.advancedFilters);
   themeButtons.forEach((button) => button.addEventListener("click", () => setTheme(button.dataset.themeValue)));
+  window.addEventListener("settings:open", () => switchTab("settings"));
+  window.addEventListener("safety:changed", async () => {
+    state.safetySettings = BiliTaskSafety.normalizeSettings(await readStorage(BiliTaskSafety.STORAGE_KEY, BiliTaskSafety.DEFAULTS));
+    state.cooldown = await readStorage(STORAGE_KEYS.cooldown, null);
+    updateSafetyIndicator();
+  });
   elements.sessionAvatar.addEventListener("error", () => elements.sessionAvatar.classList.add("is-hidden"));
   elements.tabs.forEach((button) => button.addEventListener("click", () => switchTab(button.dataset.tab)));
   elements.reconnectBtn.addEventListener("click", () => connectToBili(true));
@@ -1160,7 +1533,8 @@ function bindEvents() {
     });
   }
   elements.openBiliBtn.addEventListener("click", () => chrome.tabs.create({ url: "https://www.bilibili.com/" }));
-  elements.scanBtn.addEventListener("click", scan);
+  elements.scanBtn.addEventListener("click", () => scan(false));
+  elements.restartScanBtn.addEventListener("click", () => scan(true));
   elements.stopBtn.addEventListener("click", () => {
     state.stopRequested = true;
     elements.stopBtn.disabled = true;
@@ -1168,9 +1542,22 @@ function bindEvents() {
   });
   elements.selectAllBtn.addEventListener("click", () => chooseAll(true));
   elements.clearSelectionBtn.addEventListener("click", () => chooseAll(false));
+  elements.candidatePrevBtn.addEventListener("click", () => { state.candidatePage -= 1; renderCandidates(); });
+  elements.candidateNextBtn.addEventListener("click", () => { state.candidatePage += 1; renderCandidates(); });
   elements.executeBtn.addEventListener("click", executeSelected);
   elements.exportBtn.addEventListener("click", exportSnapshot);
   elements.exportLogsBtn.addEventListener("click", () => downloadJson(`bili-operation-logs-${Date.now()}.json`, state.logs));
+  elements.exportDiagnosticBtn.addEventListener("click", exportDiagnostic);
+  elements.safetyProfileSelect.addEventListener("change", () => {
+    const profile = BiliTaskSafety.PROFILES[elements.safetyProfileSelect.value];
+    elements.safetyProfileHint.textContent = `${profile.label}模式：约 ${profile.baseDelay / 1000} 秒基础间隔，每 ${profile.restEvery} 项主动休息。实际间隔会随机浮动。`;
+  });
+  elements.saveSafetySettingsBtn.addEventListener("click", async () => {
+    state.safetySettings = BiliTaskSafety.normalizeSettings({ profile: elements.safetyProfileSelect.value, cooldownMinutes: Number(elements.safetyCooldownSelect.value) });
+    await writeStorage(BiliTaskSafety.STORAGE_KEY, state.safetySettings);
+    updateSafetyIndicator();
+    showToast("安全设置已保存");
+  });
   elements.clearLogsBtn.addEventListener("click", async () => {
     if (!confirm("确认清空本机保存的全部操作日志？此操作无法恢复。")) return;
     state.logs = [];
@@ -1180,6 +1567,13 @@ function bindEvents() {
 }
 
 async function init() {
+  state.safetySettings = BiliTaskSafety.normalizeSettings(await readStorage(BiliTaskSafety.STORAGE_KEY, BiliTaskSafety.DEFAULTS));
+  state.cooldown = await readStorage(STORAGE_KEYS.cooldown, null);
+  if (!BiliTaskSafety.remainingCooldown(state.cooldown)) state.cooldown = null;
+  elements.safetyProfileSelect.value = state.safetySettings.profile;
+  elements.safetyCooldownSelect.value = String(state.safetySettings.cooldownMinutes);
+  elements.safetyProfileSelect.dispatchEvent(new Event("change"));
+  updateSafetyIndicator();
   const savedSettings = await readStorage(STORAGE_KEYS.settings, {});
   const previousSettingsVersion = Number(savedSettings.settingsVersion || 0);
   state.settings = { ...DEFAULT_SETTINGS, ...savedSettings };
@@ -1218,8 +1612,19 @@ async function init() {
   writeSettingsToForm(state.settings);
   setTheme(document.documentElement.dataset.theme);
   bindEvents();
+  elements.safetyProfileSelect.dispatchEvent(new Event("change"));
   renderCandidates();
   await connectToBili();
+  state.scanTask = await readStorage(STORAGE_KEYS.scanTask, null);
+  state.actionTask = await readStorage(STORAGE_KEYS.actionTask, null);
+  const activeScan = state.scanTask && ["running", "paused"].includes(state.scanTask.status);
+  const activeAction = state.actionTask && ["running", "paused"].includes(state.actionTask.status);
+  if (activeScan || activeAction) {
+    const scanUpdatedAt = Number(state.scanTask?.updatedAt || state.scanTask?.createdAt || 0);
+    const actionUpdatedAt = Number(state.actionTask?.updatedAt || state.actionTask?.createdAt || 0);
+    if (activeAction && actionUpdatedAt >= scanUpdatedAt) await restoreActionTask(state.actionTask);
+    else await restoreScanTask(state.scanTask);
+  }
 }
 
 init().catch((error) => showToast(`初始化失败：${error.message}`, true));
