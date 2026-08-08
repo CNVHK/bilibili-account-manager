@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站账号管理工具",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "安全扫描、筛选并批量整理 B站关注、粉丝与收藏夹。",
   "permissions": [
     "storage",

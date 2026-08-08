@@ -516,23 +516,38 @@
     const select = document.createElement("select");
     select.className = assignment.target.startsWith("new:") ? "destination-select is-new" : "destination-select is-existing";
     const scheme = state.schemes[state.schemeIndex];
-    for (const category of scheme.categories.filter((item) => item.name !== "待确认")) {
-      if (category.targetGroupId === null) select.appendChild(new Option(`新建：${category.name}`, `new:${category.name}`));
+    const representedTargets = new Set();
+    for (const [index, category] of scheme.categories.filter((item) => item.name !== "待确认").entries()) {
+      const target = category.targetGroupId === null ? `new:${category.name}` : String(category.targetGroupId);
+      const targetLabel = category.targetGroupId === null ? "新建分组" : `现有：${groupName(category.targetGroupId)}`;
+      const option = new Option(`${category.name} → ${targetLabel}`, `category:${index}`);
+      option.dataset.target = target;
+      option.dataset.category = category.name;
+      option.selected = category.name === assignment.category;
+      representedTargets.add(target);
+      select.appendChild(option);
     }
-    for (const group of state.groups.filter((item) => item.id >= 0)) select.appendChild(new Option(`现有：${group.name}`, String(group.id)));
-    if (![...select.options].some((option) => option.value === assignment.target)) {
-      select.insertBefore(new Option(`新建：${assignment.category}`, assignment.target), select.firstChild);
+    for (const group of state.groups.filter((item) => item.id >= 0 && !representedTargets.has(String(item.id)))) {
+      const option = new Option(`其他现有分组：${group.name}`, `existing:${group.id}`);
+      option.dataset.target = String(group.id);
+      option.dataset.category = group.name;
+      option.selected = String(assignment.target) === String(group.id) && !scheme.categories.some((category) => category.name === assignment.category);
+      select.appendChild(option);
     }
-    select.value = assignment.target;
+    if (assignment.category === "待确认") {
+      const pending = new Option("待确认（不会执行）", "pending", true, true);
+      select.insertBefore(pending, select.firstChild);
+    }
     select.addEventListener("change", () => {
-      assignment.target = select.value;
-      if (assignment.category === "待确认" && !select.value.startsWith("new:")) {
-        assignment.category = groupName(Number(select.value));
-        assignment.reason = "人工指定目标分组";
-        state.selected.add(String(account.mid));
-      }
-      select.className = select.value.startsWith("new:") ? "destination-select is-new" : "destination-select is-existing";
-      updateReviewSummary();
+      const option = select.selectedOptions[0];
+      if (!option?.dataset.target) return;
+      assignment.target = option.dataset.target;
+      assignment.category = option.dataset.category || assignment.category;
+      assignment.confidence = 1;
+      assignment.reason = "用户指定实际目标分组";
+      state.selected.add(String(account.mid));
+      select.className = assignment.target.startsWith("new:") ? "destination-select is-new" : "destination-select is-existing";
+      renderReview();
     });
     return select;
   }
