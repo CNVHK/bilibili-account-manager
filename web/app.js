@@ -99,7 +99,51 @@
     return true;
   }
 
+  async function interruptibleSleep(ms) {
+    const end = Date.now() + Math.max(0, Number(ms) || 0);
+    while (Date.now() < end) {
+      if (state.stopRequested) return false;
+      await BiliTaskSafety.sleep(Math.min(150, end - Date.now()));
+    }
+    return !state.stopRequested;
+  }
+
+  function setAiBusy(busy) {
+    state.running = busy;
+    $("aiScanBtn").disabled = busy;
+    $("aiStopBtn").disabled = !busy;
+    $("aiSourceSelect").disabled = busy;
+    $("aiExecMode").disabled = busy;
+    $("aiCleanInvalidBtn").disabled = busy;
+    document.querySelectorAll("[data-ai-mode]").forEach((b) => { b.disabled = busy; });
+    if (busy) {
+      $("aiPlanBtn").disabled = true;
+      $("aiClassifyBtn").disabled = true;
+      $("aiExecuteBtn").disabled = true;
+    } else {
+      $("aiPlanBtn").disabled = state.aiItems.length === 0;
+      $("aiClassifyBtn").disabled = state.aiSchemes.length === 0;
+      $("aiExecuteBtn").disabled = state.aiSelected.size === 0;
+    }
+  }
+
+  function setAiProgress(current, total) {
+    const wrap = $("aiProgressWrap");
+    if (!total || total <= 0) {
+      wrap.classList.add("is-hidden");
+      return;
+    }
+    wrap.classList.remove("is-hidden");
+    const pct = Math.min(100, Math.max(0, Math.round((current / total) * 100)));
+    $("aiProgressBar").style.width = `${pct}%`;
+  }
+
   function switchTab(tab) {
+    if (state.running && tab !== state.tab && (tab === "following" || tab === "fans")) {
+      showToast("当前有任务正在运行，请先点击“暂停/停止”再切换清理页", true);
+      return;
+    }
+    const prevTab = state.tab;
     state.tab = tab;
     document.querySelectorAll(".nav-item").forEach((btn) => btn.classList.toggle("is-active", btn.dataset.tab === tab));
     $("cleanupView").classList.toggle("is-hidden", tab !== "following" && tab !== "fans");
@@ -120,9 +164,11 @@
       $("followerMaxWrap").classList.toggle("is-hidden", isFans);
       $("mutualWrap").classList.toggle("is-hidden", isFans);
       $("fanActionWrap").classList.toggle("is-hidden", !isFans);
-      state.candidates = [];
-      state.selected.clear();
-      renderCandidates();
+      if (prevTab !== tab && (prevTab === "following" || prevTab === "fans")) {
+        state.candidates = [];
+        state.selected.clear();
+        renderCandidates();
+      }
     } else if (tab === "ai") {
       loadAiSources().catch(() => {});
       renderRollbacks();
@@ -338,8 +384,7 @@
             } else {
               const weight = lookupCount >= 500 ? 1.5 : 1;
               const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
-              await BiliTaskSafety.sleep(pace.delay);
-              if (state.stopRequested) break;
+              if (!(await interruptibleSleep(pace.delay))) break;
               const stat = await BiliBridge.bili("getRelationStat", { mid: item.mid });
               item.follower = stat.follower;
               lookupCount += 1;
@@ -363,7 +408,7 @@
         renderCandidates();
         if (items.length < 50) break;
         page += 1;
-        await BiliTaskSafety.sleep(350);
+        if (!(await interruptibleSleep(350))) break;
       }
 
       state.statsCache = BiliTaskSafety.pruneCache(state.statsCache, CACHE_TTL);
@@ -423,7 +468,7 @@
         renderCandidates();
         if (i + 1 < batch.length && !state.stopRequested) {
           const pace = BiliTaskSafety.nextDelay(state.safety, i + 1);
-          await BiliTaskSafety.sleep(pace.delay);
+          await interruptibleSleep(pace.delay);
         }
       }
       const msg = `本批完成：成功 ${okCount}，失败 ${failCount}${state.selected.size ? `，剩余已选 ${state.selected.size}` : ""}`;
@@ -449,6 +494,7 @@
   async function loadAiSources() {
     if (!state.session) return;
     const select = $("aiSourceSelect");
+    const prevValue = select.value || "all";
     select.innerHTML = `<option value="all">全部</option>`;
     if (state.aiMode === "favorites") {
       $("aiSourceLabel").textContent = "来源收藏夹";
@@ -463,11 +509,18 @@
         select.insertAdjacentHTML("beforeend", `<option value="${g.id}">${escapeHtml(g.name)} (${g.count})</option>`);
       }
     }
+    if ([...select.options].some((opt) => opt.value === prevValue)) {
+      select.value = prevValue;
+    }
   }
 
   async function runAiScan() {
     if (!requireLogin() || state.running) return;
-    state.running = true;
+    const remain = updateCooldownUi();
+    if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
+
+    const scope = $("aiSourceSelect").value || "all";
+    state.stopRequested = false;
     state.aiItems = [];
     state.aiInvalidItems = [];
     state.aiSchemes = [];
@@ -476,18 +529,23 @@
     $("aiSchemesCard").classList.add("is-hidden");
     $("aiReviewCard").classList.add("is-hidden");
     $("aiCleanInvalidBtn").classList.add("is-hidden");
-    $("aiStatusText").textContent = "正在扫描…";
+    setAiBusy(true);
+    setAiProgress(0, 1);
+    $("aiStatusText").textContent = "正在准备扫描…";
 
     try {
       await loadAiSources();
-      const scope = $("aiSourceSelect").value;
+      if ([...$("aiSourceSelect").options].some((o) => o.value === scope)) $("aiSourceSelect").value = scope;
+
       if (state.aiMode === "favorites") {
         const targets = scope === "all" ? state.aiFolders : state.aiFolders.filter((f) => String(f.id) === scope);
+        const totalExpected = targets.reduce((sum, f) => sum + Number(f.mediaCount || 0), 0);
         const byAid = new Map();
         for (const folder of targets) {
+          if (state.stopRequested) break;
           let page = 1;
-          while (true) {
-            $("aiStatusText").textContent = `扫描收藏夹“${folder.title}”第 ${page} 页…`;
+          while (!state.stopRequested) {
+            $("aiStatusText").textContent = `扫描收藏夹“${folder.title}”第 ${page} 页（已扫 ${byAid.size} 项）…`;
             const res = await BiliBridge.bili("getFavoriteResources", { mediaId: folder.id, page, pageSize: 20 });
             for (const v of res.list || []) {
               const existing = byAid.get(v.aid);
@@ -497,9 +555,10 @@
                 byAid.set(v.aid, { ...v, originalFolderIds: [folder.id] });
               }
             }
+            setAiProgress(byAid.size, Math.max(totalExpected, byAid.size, 1));
             if (!res.hasMore || !(res.list || []).length) break;
             page += 1;
-            await BiliTaskSafety.sleep(250);
+            if (!(await interruptibleSleep(250))) break;
           }
         }
         const all = [...byAid.values()];
@@ -509,31 +568,44 @@
           $("aiCleanInvalidBtn").textContent = `清理失效视频 (${state.aiInvalidItems.length})`;
           $("aiCleanInvalidBtn").classList.remove("is-hidden");
         }
-        $("aiStatusText").textContent = `扫描完成：有效视频 ${state.aiItems.length} 个，已失效 ${state.aiInvalidItems.length} 个`;
+        $("aiStatusText").textContent = state.stopRequested
+          ? `已停止扫描：已保留 ${state.aiItems.length} 个有效视频，${state.aiInvalidItems.length} 个已失效（可直接生成方案）`
+          : `扫描完成：有效视频 ${state.aiItems.length} 个，已失效 ${state.aiInvalidItems.length} 个`;
       } else {
         const byMid = new Map();
         let page = 1;
-        while (page <= 15) {
-          $("aiStatusText").textContent = `扫描关注列表第 ${page} 页…`;
+        let expectedTotal = 0;
+        while (!state.stopRequested) {
+          $("aiStatusText").textContent = `扫描关注列表第 ${page} 页（已扫 ${byMid.size} 项）…`;
           const res = scope === "all"
             ? await BiliBridge.bili("getRelationsPage", { kind: "following", page, pageSize: 50 })
             : await BiliBridge.bili("getFollowTagPage", { tagId: Number(scope), page, pageSize: 50 });
           const list = res.list || [];
+          if (res.total) expectedTotal = Math.max(expectedTotal, Number(res.total));
           for (const u of list) byMid.set(u.mid, u);
+          setAiProgress(byMid.size, Math.max(expectedTotal, byMid.size, 1));
           if (list.length < 50) break;
           page += 1;
-          await BiliTaskSafety.sleep(300);
+          if (!(await interruptibleSleep(300))) break;
         }
         state.aiItems = [...byMid.values()];
-        $("aiStatusText").textContent = `扫描完成：共 ${state.aiItems.length} 个关注账号`;
+        $("aiStatusText").textContent = state.stopRequested
+          ? `已停止扫描：已保留 ${state.aiItems.length} 个关注账号（可直接生成方案）`
+          : `扫描完成：共 ${state.aiItems.length} 个关注账号`;
       }
-      $("aiPlanBtn").disabled = state.aiItems.length === 0;
-      await addLog(`AI 整理扫描完成（${state.aiMode}）：${state.aiItems.length} 项`);
+      await addLog(`AI 整理扫描${state.stopRequested ? "已停止" : "完成"}（${state.aiMode}）：${state.aiItems.length} 项`);
     } catch (err) {
-      $("aiStatusText").textContent = err.message || "扫描失败";
-      showToast(err.message || "扫描失败", true);
+      if (BiliTaskSafety.isRiskError(err)) {
+        const msg = BiliTaskSafety.riskPauseMessage(err);
+        await triggerCooldown(msg);
+        $("aiStatusText").textContent = msg;
+        showToast(msg, true);
+      } else {
+        $("aiStatusText").textContent = err.message || "扫描失败";
+        showToast(err.message || "扫描失败", true);
+      }
     } finally {
-      state.running = false;
+      setAiBusy(false);
     }
   }
 
@@ -549,8 +621,9 @@
 
   async function runAiPlan() {
     if (!state.aiItems.length || state.running) return;
-    state.running = true;
-    $("aiPlanBtn").disabled = true;
+    state.stopRequested = false;
+    setAiBusy(true);
+    setAiProgress(0, 0);
     $("aiStatusText").textContent = "AI 正在生成 3 套整理方案…";
     try {
       const instruction = $("aiInstruction").value.trim() || "按主题和使用场景清晰分类，尽量复用已有目录，难以判断的放入待确认。";
@@ -565,6 +638,10 @@
         { role: "system", content: "你是信息架构助手。只返回严格 JSON：{schemes:[{name,description,categories:[{name,description,existingId}]}]}。给出 3 套不同侧重点的方案，每套必须包含“待确认”。优先复用已有目录并填其 existingId。" },
         { role: "user", content: JSON.stringify({ mode: state.aiMode, instruction, existing, sample }) }
       ]);
+      if (state.stopRequested) {
+        $("aiStatusText").textContent = "已取消生成方案";
+        return;
+      }
       const rawSchemes = BiliAiSchema.extractSchemes(res);
       state.aiSchemes = rawSchemes.slice(0, 3).map((s, i) => {
         const norm = BiliAiSchema.normalizeSchemeSource(s, i);
@@ -575,14 +652,12 @@
       state.aiSchemeIndex = 0;
       renderAiSchemes();
       $("aiSchemesCard").classList.remove("is-hidden");
-      $("aiClassifyBtn").disabled = false;
       $("aiStatusText").textContent = `已生成 ${state.aiSchemes.length} 套方案，请选择一套后点击“3. AI 逐项分类”`;
     } catch (err) {
       $("aiStatusText").textContent = err.message || "生成方案失败";
       showToast(err.message || "生成方案失败", true);
     } finally {
-      state.running = false;
-      $("aiPlanBtn").disabled = false;
+      setAiBusy(false);
     }
   }
 
@@ -599,8 +674,9 @@
   async function runAiClassify() {
     const scheme = state.aiSchemes[state.aiSchemeIndex];
     if (!scheme || state.running) return;
-    state.running = true;
-    $("aiClassifyBtn").disabled = true;
+    state.stopRequested = false;
+    setAiBusy(true);
+    setAiProgress(0, state.aiItems.length);
     state.aiAssignments.clear();
     state.aiSelected.clear();
 
@@ -608,8 +684,10 @@
       const catNames = scheme.categories.map((c) => c.name);
       const batchSize = 35;
       for (let i = 0; i < state.aiItems.length; i += batchSize) {
+        if (state.stopRequested) break;
         const slice = state.aiItems.slice(i, i + batchSize);
-        $("aiStatusText").textContent = `AI 正在分类 ${Math.min(i + batchSize, state.aiItems.length)}/${state.aiItems.length}…`;
+        const done = Math.min(i + batchSize, state.aiItems.length);
+        $("aiStatusText").textContent = `AI 正在分类 ${done}/${state.aiItems.length}…`;
         const compact = slice.map((x) => state.aiMode === "favorites"
           ? { id: String(x.aid), title: x.title, tname: x.tname, up: x.upper?.name || "" }
           : { id: String(x.mid), name: x.name, sign: (x.sign || "").slice(0, 80) }
@@ -625,23 +703,26 @@
           state.aiAssignments.set(id, { category: cat, reason: String(row.reason || "") });
           if (cat !== "待确认") state.aiSelected.add(id);
         }
+        setAiProgress(done, state.aiItems.length);
       }
       renderAiReview();
       $("aiReviewCard").classList.remove("is-hidden");
-      $("aiExecuteBtn").disabled = state.aiSelected.size === 0;
-      $("aiStatusText").textContent = `分类完成：已自动勾选 ${state.aiSelected.size} 项可执行变更，请复核后执行`;
+      $("aiStatusText").textContent = state.stopRequested
+        ? `已停止分类：已保留 ${state.aiSelected.size} 项可执行变更，请复核后执行`
+        : `分类完成：已自动勾选 ${state.aiSelected.size} 项可执行变更，请复核后执行`;
     } catch (err) {
       $("aiStatusText").textContent = err.message || "分类失败";
       showToast(err.message || "分类失败", true);
     } finally {
-      state.running = false;
-      $("aiClassifyBtn").disabled = false;
+      setAiBusy(false);
     }
   }
 
   function renderAiReview() {
     $("aiReviewSummary").textContent = `共 ${state.aiItems.length} 项 · 已选 ${state.aiSelected.size} 项`;
     $("aiExecuteBtn").disabled = state.running || state.aiSelected.size === 0;
+    const scheme = state.aiSchemes[state.aiSchemeIndex];
+    const catNames = scheme ? scheme.categories.map((c) => c.name) : ["待确认"];
     $("aiReviewList").innerHTML = state.aiItems.slice(0, 200).map((item) => {
       const isFav = state.aiMode === "favorites";
       const id = String(isFav ? item.aid : item.mid);
@@ -650,6 +731,7 @@
         ? (item.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}` : `https://www.bilibili.com/video/av${encodeURIComponent(item.aid)}`)
         : `https://space.bilibili.com/${encodeURIComponent(item.mid)}`;
       const assign = state.aiAssignments.get(id) || { category: "待确认", reason: "" };
+      const optionsHtml = catNames.map((c) => `<option value="${escapeHtml(c)}" ${c === assign.category ? "selected" : ""}>${escapeHtml(c)}</option>`).join("");
       return `
         <div class="row-item">
           <input type="checkbox" data-ai-id="${escapeHtml(id)}" ${state.aiSelected.has(id) ? "checked" : ""}>
@@ -657,7 +739,7 @@
             <div class="row-title"><a class="profile-link" href="${escapeHtml(href)}" data-external="${escapeHtml(href)}" title="${isFav ? "打开视频页面" : "打开 B站个人主页"}">${escapeHtml(title)}</a></div>
             <div class="row-sub">${escapeHtml(assign.reason || "")}</div>
           </div>
-          <div class="row-meta"><span class="pill pill-accent">${escapeHtml(assign.category)}</span></div>
+          <div class="row-meta"><select class="row-cat-select" data-ai-cat="${escapeHtml(id)}">${optionsHtml}</select></div>
         </div>
       `;
     }).join("");
@@ -670,8 +752,8 @@
     const mode = $("aiExecMode").value;
     if (!confirm(`确认执行 ${state.aiSelected.size} 项 ${state.aiMode === "favorites" ? "收藏夹" : "关注分组"} 整理？\n执行前会自动记录回退快照。`)) return;
 
-    state.running = true;
-    $("aiExecuteBtn").disabled = true;
+    state.stopRequested = false;
+    setAiBusy(true);
     const scheme = state.aiSchemes[state.aiSchemeIndex];
     const targetCache = new Map();
     const verifiedOps = [];
@@ -680,7 +762,9 @@
 
     try {
       const ids = [...state.aiSelected];
+      setAiProgress(0, ids.length);
       for (let i = 0; i < ids.length; i += 1) {
+        if (state.stopRequested) break;
         const id = ids[i];
         const assign = state.aiAssignments.get(id);
         if (!assign || assign.category === "待确认") continue;
@@ -709,6 +793,7 @@
             }
             okCount += 1;
             verifiedOps.push({ aid: video.aid, added: [targetId], removed: delIds });
+            state.aiSelected.delete(id);
           } else {
             failCount += 1;
           }
@@ -735,13 +820,18 @@
           if (res.ok) {
             okCount += 1;
             verifiedOps.push({ mid: user.mid, beforeTags });
+            state.aiSelected.delete(id);
           } else {
             failCount += 1;
           }
         }
 
-        const pace = BiliTaskSafety.nextDelay(state.safety, i + 1);
-        await BiliTaskSafety.sleep(pace.delay);
+        setAiProgress(i + 1, ids.length);
+        renderAiReview();
+        if (i + 1 < ids.length && !state.stopRequested) {
+          const pace = BiliTaskSafety.nextDelay(state.safety, i + 1);
+          if (!(await interruptibleSleep(pace.delay))) break;
+        }
       }
 
       if (verifiedOps.length) {
@@ -755,7 +845,7 @@
         await BiliBridge.storageSet(KEYS.rollbacks, state.rollbacks);
         renderRollbacks();
       }
-      const msg = `AI 整理执行完成：成功 ${okCount}，失败 ${failCount}`;
+      const msg = `${state.stopRequested ? "已停止执行" : "AI 整理执行完成"}：成功 ${okCount}，失败 ${failCount}`;
       $("aiStatusText").textContent = msg;
       showToast(msg, failCount > 0);
       await addLog(msg);
@@ -763,33 +853,53 @@
       if (BiliTaskSafety.isRiskError(err)) await triggerCooldown(err.message);
       showToast(err.message || "执行失败", true);
     } finally {
-      state.running = false;
-      $("aiExecuteBtn").disabled = false;
+      setAiBusy(false);
     }
   }
 
   async function cleanInvalidVideos() {
     if (!state.aiInvalidItems.length || state.running) return;
     if (!confirm(`确认从收藏夹中删除 ${state.aiInvalidItems.length} 个已失效视频？`)) return;
-    state.running = true;
+    state.stopRequested = false;
+    setAiBusy(true);
+    const total = state.aiInvalidItems.length;
+    setAiProgress(0, total);
     let ok = 0;
+    const remaining = [];
     try {
       for (let i = 0; i < state.aiInvalidItems.length; i += 1) {
+        if (state.stopRequested) {
+          remaining.push(...state.aiInvalidItems.slice(i));
+          break;
+        }
         const v = state.aiInvalidItems[i];
-        $("aiStatusText").textContent = `正在清理失效视频 ${i + 1}/${state.aiInvalidItems.length}…`;
+        $("aiStatusText").textContent = `正在清理失效视频 ${i + 1}/${total}…`;
         const res = await BiliBridge.bili("modifyFavoriteResource", { aid: v.aid, addMediaIds: [], delMediaIds: v.originalFolderIds });
         if (res.ok) ok += 1;
-        await BiliTaskSafety.sleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay);
+        else remaining.push(v);
+        setAiProgress(i + 1, total);
+        if (i + 1 < state.aiInvalidItems.length && !state.stopRequested) {
+          if (!(await interruptibleSleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay))) {
+            remaining.push(...state.aiInvalidItems.slice(i + 1));
+            break;
+          }
+        }
       }
-      state.aiInvalidItems = [];
-      $("aiCleanInvalidBtn").classList.add("is-hidden");
-      showToast(`已清理 ${ok} 个失效视频`);
-      await addLog(`清理失效视频完成：${ok} 个`);
+      state.aiInvalidItems = remaining;
+      if (remaining.length) {
+        $("aiCleanInvalidBtn").textContent = `清理失效视频 (${remaining.length})`;
+      } else {
+        $("aiCleanInvalidBtn").classList.add("is-hidden");
+      }
+      const msg = `${state.stopRequested ? "已停止清理" : "清理完成"}：已删除 ${ok} 个失效视频${remaining.length ? `，剩余 ${remaining.length} 个` : ""}`;
+      $("aiStatusText").textContent = msg;
+      showToast(msg);
+      await addLog(msg);
     } catch (err) {
       if (BiliTaskSafety.isRiskError(err)) await triggerCooldown(err.message);
       showToast(err.message || "清理失败", true);
     } finally {
-      state.running = false;
+      setAiBusy(false);
     }
   }
 
@@ -818,10 +928,13 @@
     const rb = state.rollbacks.find((r) => r.id === id);
     if (!rb || state.running) return;
     if (!confirm(`确认回退这批 ${rb.ops.length} 项变更？`)) return;
-    state.running = true;
+    state.stopRequested = false;
+    setAiBusy(true);
+    setAiProgress(0, rb.ops.length);
     let ok = 0;
     try {
       for (let i = 0; i < rb.ops.length; i += 1) {
+        if (state.stopRequested) break;
         const op = rb.ops[i];
         $("aiStatusText").textContent = `正在回退 ${i + 1}/${rb.ops.length}…`;
         if (rb.mode === "favorites") {
@@ -831,14 +944,20 @@
           const res = await BiliBridge.bili("setFollowTags", { mid: op.mid, tagIds: op.beforeTags || [0] });
           if (res.ok) ok += 1;
         }
-        await BiliTaskSafety.sleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay);
+        setAiProgress(i + 1, rb.ops.length);
+        if (i + 1 < rb.ops.length && !state.stopRequested) {
+          if (!(await interruptibleSleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay))) break;
+        }
       }
-      showToast(`回退完成：成功 ${ok}/${rb.ops.length}`);
-      await addLog(`回退完成（${rb.id}）：${ok}/${rb.ops.length}`);
+      const msg = `${state.stopRequested ? "已停止回退" : "回退完成"}：成功 ${ok}/${rb.ops.length}`;
+      $("aiStatusText").textContent = msg;
+      showToast(msg);
+      await addLog(`回退（${rb.id}）：${ok}/${rb.ops.length}`);
     } catch (err) {
+      if (BiliTaskSafety.isRiskError(err)) await triggerCooldown(err.message);
       showToast(err.message || "回退失败", true);
     } finally {
-      state.running = false;
+      setAiBusy(false);
     }
   }
 
@@ -897,7 +1016,13 @@
       showToast("已退出登录");
     });
 
-    // 登录弹窗
+    // 登录弹窗（支持点击遮罩或 ESC 关闭）
+    $("loginModal").addEventListener("click", (e) => {
+      if (e.target === $("loginModal")) closeLoginModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("loginModal").classList.contains("is-hidden")) closeLoginModal();
+    });
     document.querySelectorAll("[data-login-tab]").forEach((b) => b.addEventListener("click", () => switchLoginTab(b.dataset.loginTab)));
     $("refreshQrBtn").addEventListener("click", loadQrCode);
     $("copyQrUrlBtn").addEventListener("click", async () => {
@@ -958,6 +1083,11 @@
     $("aiPlanBtn").addEventListener("click", runAiPlan);
     $("aiClassifyBtn").addEventListener("click", runAiClassify);
     $("aiExecuteBtn").addEventListener("click", runAiExecute);
+    $("aiStopBtn").addEventListener("click", () => {
+      state.stopRequested = true;
+      $("aiStatusText").textContent = "正在停止当前任务…";
+      showToast("正在停止任务…");
+    });
     $("aiCleanInvalidBtn").addEventListener("click", cleanInvalidVideos);
     $("aiSchemesList").addEventListener("click", (e) => {
       const card = e.target.closest("[data-scheme-idx]");
@@ -972,12 +1102,35 @@
       });
       renderAiReview();
     });
+    $("aiInvertSelectBtn").addEventListener("click", () => {
+      state.aiItems.forEach((item) => {
+        const id = String(state.aiMode === "favorites" ? item.aid : item.mid);
+        if (state.aiSelected.has(id)) state.aiSelected.delete(id);
+        else if ((state.aiAssignments.get(id)?.category || "待确认") !== "待确认") state.aiSelected.add(id);
+      });
+      renderAiReview();
+    });
+    $("aiClearSelectBtn").addEventListener("click", () => {
+      state.aiSelected.clear();
+      renderAiReview();
+    });
     $("aiReviewList").addEventListener("change", (e) => {
       const id = e.target?.dataset?.aiId;
-      if (!id) return;
-      if (e.target.checked) state.aiSelected.add(id);
-      else state.aiSelected.delete(id);
-      renderAiReview();
+      if (id) {
+        if (e.target.checked) state.aiSelected.add(id);
+        else state.aiSelected.delete(id);
+        renderAiReview();
+        return;
+      }
+      const catId = e.target?.dataset?.aiCat;
+      if (catId) {
+        const nextCat = e.target.value;
+        const prev = state.aiAssignments.get(catId) || { reason: "" };
+        state.aiAssignments.set(catId, { ...prev, category: nextCat });
+        if (nextCat === "待确认") state.aiSelected.delete(catId);
+        else state.aiSelected.add(catId);
+        renderAiReview();
+      }
     });
     $("aiRollbackList").addEventListener("click", async (e) => {
       const runId = e.target?.dataset?.rbRun;

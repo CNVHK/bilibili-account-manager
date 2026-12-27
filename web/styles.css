@@ -420,6 +420,7 @@ textarea { resize: vertical; }
 .profile-link:hover { color: var(--accent); border-bottom-color: var(--accent); }
 .row-sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-meta { display: flex; align-items: center; gap: 6px; flex: none; font-size: 12px; color: var(--muted); }
+.row-cat-select { width: auto; min-width: 112px; max-width: 170px; padding: 4px 8px; font-size: 12px; }
 
 .segment-bar { display: inline-flex; gap: 4px; padding: 4px; border-radius: var(--radius-md); background: var(--control-bg); border: 1px solid var(--line); }
 .segment {

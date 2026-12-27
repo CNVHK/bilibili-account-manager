@@ -154,7 +154,11 @@
               <button id="aiPlanBtn" class="btn btn-secondary" type="button" disabled>2. 生成 AI 方案</button>
               <button id="aiClassifyBtn" class="btn btn-secondary" type="button" disabled>3. AI 逐项分类</button>
               <button id="aiExecuteBtn" class="btn btn-danger" type="button" disabled>4. 执行写入</button>
+              <button id="aiStopBtn" class="btn btn-ghost" type="button" disabled>停止 / 取消</button>
               <button id="aiCleanInvalidBtn" class="btn btn-ghost is-hidden" type="button">清理失效视频</button>
+            </div>
+            <div id="aiProgressWrap" class="progress-wrap is-hidden">
+              <div class="progress-track"><div id="aiProgressBar" class="progress-bar"></div></div>
             </div>
             <p id="aiStatusText" class="muted" style="margin:10px 0 0;">免费无限项数 · 请在“设置”中配置你自己的 AI API Key 或本机 Ollama</p>
           </div>
@@ -172,6 +176,8 @@
               </div>
               <div class="list-actions">
                 <button id="aiSelectAllBtn" class="btn btn-ghost" type="button">全选有效项</button>
+                <button id="aiInvertSelectBtn" class="btn btn-ghost" type="button">反选</button>
+                <button id="aiClearSelectBtn" class="btn btn-ghost" type="button">清空</button>
               </div>
             </div>
             <div id="aiReviewList" class="item-list"></div>

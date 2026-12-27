@@ -1,6 +1,6 @@
 {
   "name": "bilibili-account-manager",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "免费开源的 B站账号管理工具（Windows 便携版 / Android APK）",
   "scripts": {
