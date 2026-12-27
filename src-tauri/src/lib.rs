@@ -3,7 +3,7 @@ mod auth;
 mod bili;
 mod storage;
 
-use ai::{request_ai, AiRequestPayload};
+use ai::{list_ai_models, request_ai, AiModelsPayload, AiRequestPayload};
 use auth::{
     check_cookie_needs_refresh, ensure_buvid, generate_qr, parse_cookie_string, poll_qr,
     AuthCredentials, QrGenerateResult, QrPollResult,
@@ -127,6 +127,48 @@ async fn ai_request(payload: AiRequestPayload) -> Result<Value, String> {
     request_ai(payload).await
 }
 
+#[tauri::command]
+async fn ai_list_models(payload: AiModelsPayload) -> Result<Vec<String>, String> {
+    list_ai_models(payload).await
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开链接失败: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = trimmed;
+        Ok(())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -148,7 +190,9 @@ pub fn run() {
             auth_status,
             auth_logout,
             bili_call,
-            ai_request
+            ai_request,
+            ai_list_models,
+            open_external
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

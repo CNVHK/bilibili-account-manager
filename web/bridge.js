@@ -34,6 +34,8 @@
     authStatus: () => invoke("auth_status"),
     logout: () => invoke("auth_logout"),
     bili,
-    aiRequest: (payload) => invoke("ai_request", { payload })
+    aiRequest: (payload) => invoke("ai_request", { payload }),
+    aiListModels: (payload) => invoke("ai_list_models", { payload }),
+    openExternal: (url) => invoke("open_external", { url })
   };
 })();

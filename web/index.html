@@ -145,7 +145,7 @@
                 </select>
               </label>
             </div>
-            <label style="display:block;margin-top:10px;">
+            <label class="block-label" style="margin-top:10px;">
               <span>告诉 AI 你的整理要求</span>
               <textarea id="aiInstruction" rows="2" placeholder="例如：按主题与实用场景合并分类，尽量复用已有收藏夹/分组，不确定的放入“待确认”。"></textarea>
             </label>
@@ -189,6 +189,21 @@
         <!-- 设置与日志面板 -->
         <section id="settingsView" class="panel-stack is-hidden">
           <div class="card">
+            <h3>界面主题（8 套精调配色）</h3>
+            <p class="muted" style="margin:4px 0 0;">点击即可实时切换，自动保存到本地。</p>
+            <div class="theme-gallery" id="themeGallery" aria-label="界面主题">
+              <button class="theme-option" data-theme-value="dark" type="button"><span class="theme-preview theme-preview-dark"></span><strong>暗黑</strong><small>电光蓝与夜幕玻璃</small></button>
+              <button class="theme-option" data-theme-value="matcha" type="button"><span class="theme-preview theme-preview-matcha"></span><strong>抹茶</strong><small>柔和绿与米白底色</small></button>
+              <button class="theme-option" data-theme-value="paper" type="button"><span class="theme-preview theme-preview-paper"></span><strong>纸质</strong><small>暖纸张与朱砂点缀</small></button>
+              <button class="theme-option" data-theme-value="ink" type="button"><span class="theme-preview theme-preview-ink"></span><strong>水墨</strong><small>宣纸灰与墨色层次</small></button>
+              <button class="theme-option" data-theme-value="aurora" type="button"><span class="theme-preview theme-preview-aurora"></span><strong>极光</strong><small>流光玻璃与悬浮卡片</small></button>
+              <button class="theme-option" data-theme-value="porcelain" type="button"><span class="theme-preview theme-preview-porcelain"></span><strong>青花</strong><small>瓷白釉面与青蓝描边</small></button>
+              <button class="theme-option" data-theme-value="amber" type="button"><span class="theme-preview theme-preview-amber"></span><strong>琥珀</strong><small>暖金暗木与层叠光泽</small></button>
+              <button class="theme-option" data-theme-value="terminal" type="button"><span class="theme-preview theme-preview-terminal"></span><strong>终端</strong><small>方正网格与荧光信号</small></button>
+            </div>
+          </div>
+
+          <div class="card">
             <h3>AI 服务配置（自带 Key / 本机 Ollama）</h3>
             <div class="form-row" style="margin-top:10px;">
               <label>
@@ -203,26 +218,35 @@
                   <option value="custom">自定义 OpenAI 兼容</option>
                 </select>
               </label>
-              <label>
-                <span>模型名称</span>
-                <input id="aiModel" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / gpt-4.1-mini">
-              </label>
               <label id="aiBaseUrlWrap" class="is-hidden">
                 <span>接口地址</span>
                 <input id="aiBaseUrl" type="text" placeholder="https://example.com/v1">
               </label>
               <label>
                 <span>API Key</span>
-                <input id="aiApiKey" type="password" autocomplete="off" placeholder="Ollama 可留空">
+                <input id="aiApiKey" type="password" autocomplete="off" placeholder="填写后可自动获取模型列表；Ollama 可留空">
+              </label>
+              <label>
+                <span>模型名称（支持自动获取并选择）</span>
+                <div class="model-input-group">
+                  <input id="aiModel" type="text" list="aiModelDatalist" value="deepseek-chat" placeholder="如 deepseek-chat / gpt-4.1-mini">
+                  <button id="fetchModelsBtn" class="btn btn-secondary" type="button">获取模型</button>
+                </div>
+                <datalist id="aiModelDatalist"></datalist>
+              </label>
+              <label id="aiModelSelectWrap" class="is-hidden">
+                <span>已获取的可用模型（点选填入）</span>
+                <select id="aiModelSelect"></select>
               </label>
             </div>
             <div class="action-bar" style="margin-top:12px;">
               <button id="saveAiBtn" class="btn btn-primary" type="button">保存 AI 配置</button>
+              <span id="modelsStatusText" class="muted status-inline"></span>
             </div>
           </div>
 
           <div class="card">
-            <h3>风控安全与外观</h3>
+            <h3>风控安全设置</h3>
             <div class="form-row" style="margin-top:10px;">
               <label>
                 <span>写入节奏</span>
@@ -240,16 +264,9 @@
                   <option value="60">60 分钟</option>
                 </select>
               </label>
-              <label>
-                <span>界面主题</span>
-                <select id="themeSelect">
-                  <option value="dark">深色护眼</option>
-                  <option value="light">浅色清爽</option>
-                </select>
-              </label>
             </div>
             <div class="action-bar" style="margin-top:12px;">
-              <button id="saveSafetyBtn" class="btn btn-primary" type="button">保存设置</button>
+              <button id="saveSafetyBtn" class="btn btn-primary" type="button">保存安全设置</button>
               <span id="dataDirText" class="muted status-inline"></span>
             </div>
           </div>

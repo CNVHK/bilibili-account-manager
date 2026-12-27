@@ -273,16 +273,20 @@
     list.className = "item-list";
     list.innerHTML = state.candidates.slice(0, 200).map((item) => {
       const faceUrl = normalizeImgUrl(item.face);
+      const profileUrl = `https://space.bilibili.com/${encodeURIComponent(item.mid)}`;
       return `
-      <label class="row-item">
+      <div class="row-item">
         <input type="checkbox" data-mid="${escapeHtml(item.mid)}" ${state.selected.has(item.mid) ? "checked" : ""}>
         ${faceUrl ? `<img class="avatar" src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.style.display='none'">` : ""}
         <div class="row-main">
-          <div class="row-title">${escapeHtml(item.name)} <span class="muted">UID ${escapeHtml(item.mid)}</span></div>
+          <div class="row-title">
+            <a class="profile-link" href="${escapeHtml(profileUrl)}" data-external="${escapeHtml(profileUrl)}" title="打开 B站个人主页">${escapeHtml(item.name)}</a>
+            <span class="muted">UID ${escapeHtml(item.mid)}</span>
+          </div>
           <div class="row-sub">${escapeHtml(item.sign || "暂无签名")}</div>
         </div>
         <div class="row-meta"><span class="pill">${escapeHtml(item.reason || "")}</span></div>
-      </label>
+      </div>
     `;
     }).join("") + (state.candidates.length > 200 ? `<div class="muted" style="text-align:center;padding:8px;">仅展示前 200 项，共 ${state.candidates.length} 项</div>` : "");
   }
@@ -639,18 +643,22 @@
     $("aiReviewSummary").textContent = `共 ${state.aiItems.length} 项 · 已选 ${state.aiSelected.size} 项`;
     $("aiExecuteBtn").disabled = state.running || state.aiSelected.size === 0;
     $("aiReviewList").innerHTML = state.aiItems.slice(0, 200).map((item) => {
-      const id = String(state.aiMode === "favorites" ? item.aid : item.mid);
-      const title = state.aiMode === "favorites" ? item.title : item.name;
+      const isFav = state.aiMode === "favorites";
+      const id = String(isFav ? item.aid : item.mid);
+      const title = isFav ? item.title : item.name;
+      const href = isFav
+        ? (item.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}` : `https://www.bilibili.com/video/av${encodeURIComponent(item.aid)}`)
+        : `https://space.bilibili.com/${encodeURIComponent(item.mid)}`;
       const assign = state.aiAssignments.get(id) || { category: "待确认", reason: "" };
       return `
-        <label class="row-item">
+        <div class="row-item">
           <input type="checkbox" data-ai-id="${escapeHtml(id)}" ${state.aiSelected.has(id) ? "checked" : ""}>
           <div class="row-main">
-            <div class="row-title">${escapeHtml(title)}</div>
+            <div class="row-title"><a class="profile-link" href="${escapeHtml(href)}" data-external="${escapeHtml(href)}" title="${isFav ? "打开视频页面" : "打开 B站个人主页"}">${escapeHtml(title)}</a></div>
             <div class="row-sub">${escapeHtml(assign.reason || "")}</div>
           </div>
           <div class="row-meta"><span class="pill pill-accent">${escapeHtml(assign.category)}</span></div>
-        </label>
+        </div>
       `;
     }).join("");
   }
@@ -842,9 +850,18 @@
       $("dataDirText").textContent = `数据目录：${info.dataDir}`;
     } catch (_err) {}
 
+    const VALID_THEMES = new Set(["dark", "matcha", "paper", "ink", "aurora", "porcelain", "amber", "terminal"]);
+    function applyTheme(theme) {
+      const safe = VALID_THEMES.has(theme) ? theme : "dark";
+      document.documentElement.dataset.theme = safe;
+      document.querySelectorAll("#themeGallery .theme-option").forEach((btn) => {
+        btn.classList.toggle("is-active", btn.dataset.themeValue === safe);
+      });
+      return safe;
+    }
+
     const savedTheme = await BiliBridge.storageGet(KEYS.theme, "dark");
-    document.documentElement.dataset.theme = savedTheme;
-    $("themeSelect").value = savedTheme;
+    applyTheme(savedTheme);
 
     state.safety = BiliTaskSafety.normalizeSettings(await BiliBridge.storageGet(KEYS.safety, BiliTaskSafety.DEFAULTS));
     $("safetyProfile").value = state.safety.profile;
@@ -973,12 +990,75 @@
       }
     });
 
+    // 全局外部链接拦截（点击用户名/视频标题在系统默认浏览器打开）
+    document.addEventListener("click", (e) => {
+      const link = e.target.closest("a[data-external]");
+      if (!link) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const url = link.dataset.external;
+      BiliBridge.openExternal(url).catch(() => window.open(url, "_blank", "noopener,noreferrer"));
+    });
+
+    // 8 套主题点击即刻切换
+    $("themeGallery").addEventListener("click", async (e) => {
+      const btn = e.target.closest(".theme-option");
+      if (!btn) return;
+      const next = applyTheme(btn.dataset.themeValue);
+      await BiliBridge.storageSet(KEYS.theme, next);
+      showToast(`已切换主题：${btn.querySelector("strong")?.textContent || next}`);
+    });
+
+    // AI 模型列表自动获取
+    async function fetchAiModels(silent = false) {
+      const provider = $("aiProvider").value;
+      const apiKey = $("aiApiKey").value.trim();
+      const baseUrl = $("aiBaseUrl").value.trim();
+      if (!apiKey && provider !== "ollama" && provider !== "custom") {
+        if (!silent) showToast("请先填写 API Key", true);
+        return;
+      }
+      const btn = $("fetchModelsBtn");
+      btn.disabled = true;
+      btn.textContent = "获取中…";
+      $("modelsStatusText").textContent = "正在拉取模型列表…";
+      try {
+        const models = await BiliBridge.aiListModels({ provider, apiKey, baseUrl });
+        const datalist = $("aiModelDatalist");
+        const select = $("aiModelSelect");
+        datalist.innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
+        select.innerHTML = `<option value="">-- 选择已获取的模型（共 ${models.length} 个）--</option>` +
+          models.map((m) => `<option value="${escapeHtml(m)}" ${m === $("aiModel").value.trim() ? "selected" : ""}>${escapeHtml(m)}</option>`).join("");
+        $("aiModelSelectWrap").classList.remove("is-hidden");
+        if (!models.includes($("aiModel").value.trim()) && models.length) {
+          $("aiModel").value = models[0];
+          select.value = models[0];
+        }
+        $("modelsStatusText").textContent = `已获取 ${models.length} 个可用模型`;
+        if (!silent) showToast(`成功获取 ${models.length} 个模型`);
+      } catch (err) {
+        $("modelsStatusText").textContent = err.message || "获取模型列表失败";
+        if (!silent) showToast(err.message || "获取模型列表失败", true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "获取模型";
+      }
+    }
+
     // 设置面板
     $("aiProvider").addEventListener("change", () => {
       const p = $("aiProvider").value;
       $("aiBaseUrlWrap").classList.toggle("is-hidden", p !== "custom");
       const defaults = { deepseek: "deepseek-chat", openai: "gpt-4.1-mini", qwen: "qwen-plus", zhipu: "glm-4-flash", moonshot: "moonshot-v1-8k", ollama: "qwen2.5:7b" };
       if (defaults[p]) $("aiModel").value = defaults[p];
+      if (p === "ollama" || $("aiApiKey").value.trim()) fetchAiModels(true);
+    });
+    $("aiApiKey").addEventListener("change", () => {
+      if ($("aiApiKey").value.trim()) fetchAiModels(true);
+    });
+    $("fetchModelsBtn").addEventListener("click", () => fetchAiModels(false));
+    $("aiModelSelect").addEventListener("change", () => {
+      if ($("aiModelSelect").value) $("aiModel").value = $("aiModelSelect").value;
     });
     $("saveAiBtn").addEventListener("click", async () => {
       state.aiSettings = {
@@ -996,10 +1076,7 @@
         cooldownMinutes: Number($("safetyCooldown").value)
       });
       await BiliBridge.storageSet(KEYS.safety, state.safety);
-      const theme = $("themeSelect").value;
-      document.documentElement.dataset.theme = theme;
-      await BiliBridge.storageSet(KEYS.theme, theme);
-      showToast("设置已保存");
+      showToast("安全设置已保存");
     });
     $("clearLogsBtn").addEventListener("click", async () => {
       state.logs = [];
