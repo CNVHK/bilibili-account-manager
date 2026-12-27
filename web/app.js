@@ -1,0 +1,997 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const MAX_BATCH = 20;
+  const CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+  const KEYS = {
+    ai: "settings.ai.v1",
+    safety: "settings.safety.v1",
+    theme: "settings.theme.v1",
+    cooldown: "safety.cooldown.v1",
+    statsCache: "cache.followingStats.v1",
+    logs: "logs.v1",
+    rollbacks: "ai.rollbacks.v1",
+    baselines: "ai.baselines.v1"
+  };
+  const DEFAULT_RISK_KW = ["bili_", "加微信", "微信", "wx", "qq", "电报", "telegram", "资源", "福利", "同城", "上门", "广告", "推广", "兼职"];
+
+  const state = {
+    tab: "following",
+    session: null,
+    running: false,
+    stopRequested: false,
+    candidates: [],
+    selected: new Set(),
+    safety: { ...BiliTaskSafety.DEFAULTS },
+    cooldown: null,
+    statsCache: {},
+    logs: [],
+    qrTimer: null,
+    qrUrl: "",
+    aiMode: "favorites",
+    aiSettings: { provider: "deepseek", model: "deepseek-chat", apiKey: "", baseUrl: "" },
+    aiFolders: [],
+    aiGroups: [],
+    aiItems: [],
+    aiInvalidItems: [],
+    aiSchemes: [],
+    aiSchemeIndex: 0,
+    aiAssignments: new Map(),
+    aiSelected: new Set(),
+    rollbacks: []
+  };
+
+  function showToast(message, isError = false) {
+    const el = $("toast");
+    el.textContent = String(message || "");
+    el.classList.toggle("is-error", Boolean(isError));
+    el.classList.add("is-show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove("is-show"), 3200);
+  }
+
+  async function addLog(text) {
+    const line = `[${new Date().toLocaleTimeString()}] ${text}`;
+    state.logs.unshift(line);
+    state.logs = state.logs.slice(0, 200);
+    $("logsList").textContent = state.logs.join("\n") || "暂无日志";
+    await BiliBridge.storageSet(KEYS.logs, state.logs).catch(() => {});
+  }
+
+  function escapeHtml(text) {
+    return String(text || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function updateCooldownUi() {
+    const remain = BiliTaskSafety.remainingCooldown(state.cooldown);
+    const badge = $("cooldownBadge");
+    if (remain > 0) {
+      badge.textContent = `风控冷却 ${BiliTaskSafety.formatDuration(remain)}`;
+      badge.classList.remove("is-hidden");
+    } else {
+      state.cooldown = null;
+      badge.classList.add("is-hidden");
+    }
+    return remain;
+  }
+
+  async function triggerCooldown(reason) {
+    state.cooldown = BiliTaskSafety.createCooldown(state.safety, reason);
+    await BiliBridge.storageSet(KEYS.cooldown, state.cooldown).catch(() => {});
+    updateCooldownUi();
+    await addLog(`触发风控冷却：${reason}`);
+  }
+
+  function requireLogin() {
+    if (!state.session) {
+      openLoginModal();
+      showToast("请先登录 B站账号", true);
+      return false;
+    }
+    return true;
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll(".nav-item").forEach((btn) => btn.classList.toggle("is-active", btn.dataset.tab === tab));
+    $("cleanupView").classList.toggle("is-hidden", tab !== "following" && tab !== "fans");
+    $("aiView").classList.toggle("is-hidden", tab !== "ai");
+    $("settingsView").classList.toggle("is-hidden", tab !== "settings");
+
+    const titles = {
+      following: ["关注清理", "扫描关注列表，按粉丝数/互关/关键词筛选并分批安全取关（每批最多 20）"],
+      fans: ["粉丝清理", "自动识别高风险营销号/僵尸粉，支持安全移除粉丝或拉黑"],
+      ai: ["AI 整理", "免费无限项数 · AI 自动规划收藏夹或关注分组，人工复核后安全执行并支持回退"],
+      settings: ["设置与日志", "配置 AI 服务、风控节奏、主题及查看本地运行日志"]
+    };
+    $("pageTitle").textContent = titles[tab][0];
+    $("pageSubtitle").textContent = titles[tab][1];
+
+    if (tab === "following" || tab === "fans") {
+      const isFans = tab === "fans";
+      $("followerMaxWrap").classList.toggle("is-hidden", isFans);
+      $("mutualWrap").classList.toggle("is-hidden", isFans);
+      $("fanActionWrap").classList.toggle("is-hidden", !isFans);
+      state.candidates = [];
+      state.selected.clear();
+      renderCandidates();
+    } else if (tab === "ai") {
+      loadAiSources().catch(() => {});
+      renderRollbacks();
+    }
+  }
+
+  // ===== 账号登录（扫码 + Cookie 导入） =====
+  async function refreshSession() {
+    try {
+      const status = await BiliBridge.authStatus();
+      if (status?.loggedIn && status.session) {
+        state.session = status.session;
+        $("accountName").textContent = status.session.name || `UID ${status.session.mid}`;
+        $("accountUid").textContent = `UID ${status.session.mid}${status.needsRefresh ? " · 建议重新扫码刷新凭据" : ""}`;
+        if (status.session.face) {
+          $("accountAvatar").src = status.session.face;
+          $("accountAvatar").classList.remove("is-hidden");
+        }
+        $("openLoginBtn").textContent = "切换账号";
+        $("logoutBtn").classList.remove("is-hidden");
+        return true;
+      }
+    } catch (_err) {}
+    state.session = null;
+    $("accountName").textContent = "未登录";
+    $("accountUid").textContent = "点击右侧登录 B站";
+    $("accountAvatar").classList.add("is-hidden");
+    $("openLoginBtn").textContent = "扫码登录";
+    $("logoutBtn").classList.add("is-hidden");
+    return false;
+  }
+
+  function stopQrPolling() {
+    if (state.qrTimer) {
+      clearInterval(state.qrTimer);
+      state.qrTimer = null;
+    }
+  }
+
+  async function loadQrCode() {
+    stopQrPolling();
+    $("qrBox").textContent = "正在获取二维码…";
+    $("qrStatusText").textContent = "正在连接 B站登录服务…";
+    try {
+      const res = await BiliBridge.qrGenerate();
+      state.qrUrl = res.url;
+      $("qrBox").innerHTML = res.svg;
+      $("qrStatusText").textContent = "请使用手机 B站 App 扫描二维码";
+      state.qrTimer = setInterval(async () => {
+        try {
+          const poll = await BiliBridge.qrPoll(res.qrcodeKey);
+          $("qrStatusText").textContent = poll.message;
+          if (poll.status === "success") {
+            stopQrPolling();
+            closeLoginModal();
+            await refreshSession();
+            showToast("B站账号登录成功");
+            await addLog(`扫码登录成功：${state.session?.name || ""} (${state.session?.mid || ""})`);
+          } else if (poll.status === "expired") {
+            stopQrPolling();
+          }
+        } catch (err) {
+          $("qrStatusText").textContent = err.message || "轮询状态失败";
+        }
+      }, 2000);
+    } catch (err) {
+      $("qrBox").textContent = "获取失败";
+      $("qrStatusText").textContent = err.message || "无法获取登录二维码";
+    }
+  }
+
+  function openLoginModal() {
+    $("loginModal").classList.remove("is-hidden");
+    switchLoginTab("qr");
+  }
+
+  function closeLoginModal() {
+    stopQrPolling();
+    $("loginModal").classList.add("is-hidden");
+  }
+
+  function switchLoginTab(tab) {
+    document.querySelectorAll("[data-login-tab]").forEach((b) => b.classList.toggle("is-active", b.dataset.loginTab === tab));
+    $("loginQrPane").classList.toggle("is-hidden", tab !== "qr");
+    $("loginCookiePane").classList.toggle("is-hidden", tab !== "cookie");
+    if (tab === "qr") loadQrCode();
+    else stopQrPolling();
+  }
+
+  // ===== 关注 / 粉丝清理 =====
+  function parseCsv(text) {
+    return String(text || "").split(/[,，\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  }
+
+  function scoreFanRisk(item, extraKeywords) {
+    const keywords = [...new Set([...DEFAULT_RISK_KW, ...extraKeywords])];
+    const haystack = `${item.name} ${item.sign}`.toLowerCase();
+    const reasons = [];
+    let score = 0;
+    const hit = keywords.find((kw) => haystack.includes(kw));
+    if (hit) { score += 2; reasons.push(`命中关键词“${hit}”`); }
+    if (/noface|default/i.test(item.face || "")) { score += 1; reasons.push("默认头像"); }
+    if (!String(item.sign || "").trim()) { score += 1; reasons.push("空签名"); }
+    if (/(vx|微信|wx|qq|加我|主页|置顶|联系)/i.test(item.sign || "")) { score += 2; reasons.push("疑似引流签名"); }
+    if (item.officialType >= 0) { score = Math.max(0, score - 2); }
+    return { score, reasons };
+  }
+
+  function matchesFollowing(item, maxFollower, mutualFilter, keywords) {
+    const reasons = [];
+    if (mutualFilter === "nonMutual" && item.attribute === 6) return null;
+    if (mutualFilter === "mutual" && item.attribute !== 6) return null;
+    if (Number.isFinite(maxFollower) && maxFollower >= 0) {
+      if (item.follower === null || item.follower > maxFollower) return null;
+      reasons.push(`粉丝 ${item.follower}`);
+    }
+    if (keywords.length) {
+      const hay = `${item.name} ${item.sign}`.toLowerCase();
+      const hit = keywords.find((kw) => hay.includes(kw));
+      if (!hit) return null;
+      reasons.push(`命中“${hit}”`);
+    }
+    if (!reasons.length) reasons.push(item.attribute === 6 ? "互相关注" : "单向关注");
+    return reasons;
+  }
+
+  function renderCandidates() {
+    const list = $("candidateList");
+    $("candidateCount").textContent = `${state.candidates.length} 项`;
+    $("selectedCount").textContent = `已选 ${state.selected.size} 项`;
+    const execBtn = $("executeCleanupBtn");
+    const batchCount = Math.min(MAX_BATCH, state.selected.size);
+    execBtn.disabled = state.running || state.selected.size === 0;
+    const actionLabel = state.tab === "following" ? "取关" : $("fanAction").value === "block" ? "拉黑" : "移除粉丝";
+    execBtn.textContent = state.selected.size > MAX_BATCH
+      ? `执行本批 ${batchCount} 项${actionLabel}（共选 ${state.selected.size}）`
+      : `执行${actionLabel}（${state.selected.size} 项）`;
+
+    if (!state.candidates.length) {
+      list.className = "item-list empty-state";
+      list.textContent = "暂无符合条件的候选账号";
+      return;
+    }
+    list.className = "item-list";
+    list.innerHTML = state.candidates.slice(0, 200).map((item) => `
+      <label class="row-item">
+        <input type="checkbox" data-mid="${escapeHtml(item.mid)}" ${state.selected.has(item.mid) ? "checked" : ""}>
+        <div class="row-main">
+          <div class="row-title">${escapeHtml(item.name)} <span class="muted">UID ${escapeHtml(item.mid)}</span></div>
+          <div class="row-sub">${escapeHtml(item.sign || "暂无签名")}</div>
+        </div>
+        <div class="row-meta"><span class="pill">${escapeHtml(item.reason || "")}</span></div>
+      </label>
+    `).join("") + (state.candidates.length > 200 ? `<div class="muted" style="text-align:center;padding:8px;">仅展示前 200 项，共 ${state.candidates.length} 项</div>` : "");
+  }
+
+  async function runCleanupScan() {
+    if (!requireLogin() || state.running) return;
+    const remain = updateCooldownUi();
+    if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
+
+    state.running = true;
+    state.stopRequested = false;
+    state.candidates = [];
+    state.selected.clear();
+    $("scanBtn").disabled = true;
+    $("pauseBtn").disabled = false;
+    $("scanProgressWrap").classList.remove("is-hidden");
+    renderCandidates();
+
+    const kind = state.tab === "fans" ? "fans" : "following";
+    const limitVal = $("scanLimit").value;
+    const maxScan = limitVal === "all" ? Number.POSITIVE_INFINITY : Number(limitVal);
+    const maxFollowerRaw = $("followerMax").value.trim();
+    const maxFollower = maxFollowerRaw === "" ? Number.NaN : Number(maxFollowerRaw);
+    const mutualFilter = $("mutualFilter").value;
+    const keywords = parseCsv($("keywordInput").value);
+    const whitelist = new Set(parseCsv($("whitelistInput").value));
+
+    let page = 1;
+    let scanned = 0;
+    let lookupCount = 0;
+
+    try {
+      while (!state.stopRequested && scanned < maxScan) {
+        $("scanStatusText").textContent = `正在读取第 ${page} 页…`;
+        const res = await BiliBridge.bili("getRelationsPage", { kind, page, pageSize: 50 });
+        const items = res.list || [];
+        const total = Math.min(res.total || items.length, maxScan);
+        if (!items.length) break;
+
+        for (const item of items) {
+          if (state.stopRequested || scanned >= maxScan) break;
+          scanned += 1;
+          if (whitelist.has(item.mid)) continue;
+
+          if (kind === "following" && Number.isFinite(maxFollower) && item.follower === null) {
+            const cached = state.statsCache[item.mid];
+            if (cached && Date.now() - cached.fetchedAt <= CACHE_TTL) {
+              item.follower = cached.follower;
+            } else {
+              const weight = lookupCount >= 500 ? 1.5 : 1;
+              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
+              await BiliTaskSafety.sleep(pace.delay);
+              if (state.stopRequested) break;
+              const stat = await BiliBridge.bili("getRelationStat", { mid: item.mid });
+              item.follower = stat.follower;
+              lookupCount += 1;
+              state.statsCache[item.mid] = { follower: stat.follower, fetchedAt: Date.now() };
+            }
+          }
+
+          if (kind === "following") {
+            const reasons = matchesFollowing(item, maxFollower, mutualFilter, keywords);
+            if (reasons) state.candidates.push({ ...item, reason: reasons.join(" · ") });
+          } else {
+            const { score, reasons } = scoreFanRisk(item, keywords);
+            if (score >= 2) state.candidates.push({ ...item, reason: `风险 ${score} · ${reasons.join("、")}` });
+          }
+
+          const pct = total > 0 ? Math.min(100, Math.round((scanned / total) * 100)) : 0;
+          $("scanProgressBar").style.width = `${pct}%`;
+          $("scanProgressDetail").textContent = `已扫描 ${scanned}/${Number.isFinite(total) ? total : "?"} · 候选 ${state.candidates.length} · 补查 ${lookupCount}`;
+        }
+
+        renderCandidates();
+        if (items.length < 50) break;
+        page += 1;
+        await BiliTaskSafety.sleep(350);
+      }
+
+      state.statsCache = BiliTaskSafety.pruneCache(state.statsCache, CACHE_TTL);
+      await BiliBridge.storageSet(KEYS.statsCache, state.statsCache).catch(() => {});
+      $("scanStatusText").textContent = state.stopRequested ? `已暂停（已扫 ${scanned} 项）` : `扫描完成，共筛选出 ${state.candidates.length} 项`;
+      await addLog(`${kind === "following" ? "关注" : "粉丝"}扫描完成：扫描 ${scanned}，候选 ${state.candidates.length}`);
+    } catch (err) {
+      if (BiliTaskSafety.isRiskError(err)) {
+        const msg = BiliTaskSafety.riskPauseMessage(err);
+        await triggerCooldown(msg);
+        $("scanStatusText").textContent = msg;
+        showToast(msg, true);
+      } else {
+        $("scanStatusText").textContent = err.message || "扫描失败";
+        showToast(err.message || "扫描失败", true);
+      }
+    } finally {
+      state.running = false;
+      $("scanBtn").disabled = false;
+      $("pauseBtn").disabled = true;
+      renderCandidates();
+    }
+  }
+
+  async function executeCleanupBatch() {
+    if (!requireLogin() || state.running || !state.selected.size) return;
+    const remain = updateCooldownUi();
+    if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
+
+    const action = state.tab === "following" ? "unfollow" : $("fanAction").value;
+    const actionName = action === "unfollow" ? "取消关注" : action === "block" ? "加入黑名单" : "移除粉丝";
+    const batch = [...state.selected].slice(0, MAX_BATCH);
+    if (!confirm(`确认对本批 ${batch.length} 个账号执行“${actionName}”？\n每次写入后都会自动三次回查确认。`)) return;
+
+    state.running = true;
+    state.stopRequested = false;
+    $("scanBtn").disabled = true;
+    $("pauseBtn").disabled = false;
+    $("executeCleanupBtn").disabled = true;
+    let okCount = 0;
+    let failCount = 0;
+
+    try {
+      for (let i = 0; i < batch.length; i += 1) {
+        if (state.stopRequested) break;
+        const mid = batch[i];
+        $("scanStatusText").textContent = `正在${actionName} ${i + 1}/${batch.length} (UID ${mid})…`;
+        const res = await BiliBridge.bili("modifyRelation", { mid, action });
+        if (res.ok) {
+          okCount += 1;
+          state.selected.delete(mid);
+          state.candidates = state.candidates.filter((c) => c.mid !== mid);
+        } else {
+          failCount += 1;
+          await addLog(`${actionName}未生效 UID ${mid}：${res.message || ""}`);
+        }
+        renderCandidates();
+        if (i + 1 < batch.length && !state.stopRequested) {
+          const pace = BiliTaskSafety.nextDelay(state.safety, i + 1);
+          await BiliTaskSafety.sleep(pace.delay);
+        }
+      }
+      const msg = `本批完成：成功 ${okCount}，失败 ${failCount}${state.selected.size ? `，剩余已选 ${state.selected.size}` : ""}`;
+      $("scanStatusText").textContent = msg;
+      showToast(msg, failCount > 0);
+      await addLog(`${actionName}${msg}`);
+    } catch (err) {
+      if (BiliTaskSafety.isRiskError(err)) {
+        await triggerCooldown(err.message);
+        showToast("检测到 B站风控信号，已自动暂停并进入冷却", true);
+      } else {
+        showToast(err.message || "执行失败", true);
+      }
+    } finally {
+      state.running = false;
+      $("scanBtn").disabled = false;
+      $("pauseBtn").disabled = true;
+      renderCandidates();
+    }
+  }
+
+  // ===== AI 整理（收藏夹 / 关注分组） =====
+  async function loadAiSources() {
+    if (!state.session) return;
+    const select = $("aiSourceSelect");
+    select.innerHTML = `<option value="all">全部</option>`;
+    if (state.aiMode === "favorites") {
+      $("aiSourceLabel").textContent = "来源收藏夹";
+      state.aiFolders = await BiliBridge.bili("getFavoriteFolders");
+      for (const f of state.aiFolders) {
+        select.insertAdjacentHTML("beforeend", `<option value="${f.id}">${escapeHtml(f.title)} (${f.mediaCount})</option>`);
+      }
+    } else {
+      $("aiSourceLabel").textContent = "来源关注分组";
+      state.aiGroups = await BiliBridge.bili("getFollowTags");
+      for (const g of state.aiGroups) {
+        select.insertAdjacentHTML("beforeend", `<option value="${g.id}">${escapeHtml(g.name)} (${g.count})</option>`);
+      }
+    }
+  }
+
+  async function runAiScan() {
+    if (!requireLogin() || state.running) return;
+    state.running = true;
+    state.aiItems = [];
+    state.aiInvalidItems = [];
+    state.aiSchemes = [];
+    state.aiAssignments.clear();
+    state.aiSelected.clear();
+    $("aiSchemesCard").classList.add("is-hidden");
+    $("aiReviewCard").classList.add("is-hidden");
+    $("aiCleanInvalidBtn").classList.add("is-hidden");
+    $("aiStatusText").textContent = "正在扫描…";
+
+    try {
+      await loadAiSources();
+      const scope = $("aiSourceSelect").value;
+      if (state.aiMode === "favorites") {
+        const targets = scope === "all" ? state.aiFolders : state.aiFolders.filter((f) => String(f.id) === scope);
+        const byAid = new Map();
+        for (const folder of targets) {
+          let page = 1;
+          while (true) {
+            $("aiStatusText").textContent = `扫描收藏夹“${folder.title}”第 ${page} 页…`;
+            const res = await BiliBridge.bili("getFavoriteResources", { mediaId: folder.id, page, pageSize: 20 });
+            for (const v of res.list || []) {
+              const existing = byAid.get(v.aid);
+              if (existing) {
+                if (!existing.originalFolderIds.includes(folder.id)) existing.originalFolderIds.push(folder.id);
+              } else {
+                byAid.set(v.aid, { ...v, originalFolderIds: [folder.id] });
+              }
+            }
+            if (!res.hasMore || !(res.list || []).length) break;
+            page += 1;
+            await BiliTaskSafety.sleep(250);
+          }
+        }
+        const all = [...byAid.values()];
+        state.aiInvalidItems = all.filter((v) => v.invalid);
+        state.aiItems = all.filter((v) => !v.invalid);
+        if (state.aiInvalidItems.length) {
+          $("aiCleanInvalidBtn").textContent = `清理失效视频 (${state.aiInvalidItems.length})`;
+          $("aiCleanInvalidBtn").classList.remove("is-hidden");
+        }
+        $("aiStatusText").textContent = `扫描完成：有效视频 ${state.aiItems.length} 个，已失效 ${state.aiInvalidItems.length} 个`;
+      } else {
+        const byMid = new Map();
+        let page = 1;
+        while (page <= 15) {
+          $("aiStatusText").textContent = `扫描关注列表第 ${page} 页…`;
+          const res = scope === "all"
+            ? await BiliBridge.bili("getRelationsPage", { kind: "following", page, pageSize: 50 })
+            : await BiliBridge.bili("getFollowTagPage", { tagId: Number(scope), page, pageSize: 50 });
+          const list = res.list || [];
+          for (const u of list) byMid.set(u.mid, u);
+          if (list.length < 50) break;
+          page += 1;
+          await BiliTaskSafety.sleep(300);
+        }
+        state.aiItems = [...byMid.values()];
+        $("aiStatusText").textContent = `扫描完成：共 ${state.aiItems.length} 个关注账号`;
+      }
+      $("aiPlanBtn").disabled = state.aiItems.length === 0;
+      await addLog(`AI 整理扫描完成（${state.aiMode}）：${state.aiItems.length} 项`);
+    } catch (err) {
+      $("aiStatusText").textContent = err.message || "扫描失败";
+      showToast(err.message || "扫描失败", true);
+    } finally {
+      state.running = false;
+    }
+  }
+
+  async function callAi(messages) {
+    return BiliBridge.aiRequest({
+      provider: state.aiSettings.provider,
+      model: state.aiSettings.model,
+      apiKey: state.aiSettings.apiKey,
+      baseUrl: state.aiSettings.baseUrl,
+      messages
+    });
+  }
+
+  async function runAiPlan() {
+    if (!state.aiItems.length || state.running) return;
+    state.running = true;
+    $("aiPlanBtn").disabled = true;
+    $("aiStatusText").textContent = "AI 正在生成 3 套整理方案…";
+    try {
+      const instruction = $("aiInstruction").value.trim() || "按主题和使用场景清晰分类，尽量复用已有目录，难以判断的放入待确认。";
+      const existing = state.aiMode === "favorites"
+        ? state.aiFolders.map((f) => ({ id: f.id, title: f.title, count: f.mediaCount }))
+        : state.aiGroups.filter((g) => g.id >= 0).map((g) => ({ id: g.id, name: g.name, count: g.count }));
+      const sample = state.aiItems.slice(0, 120).map((x) => state.aiMode === "favorites"
+        ? { aid: x.aid, title: x.title, tname: x.tname, up: x.upper?.name || "" }
+        : { mid: x.mid, name: x.name, sign: (x.sign || "").slice(0, 80), official: x.officialDesc || "" }
+      );
+      const res = await callAi([
+        { role: "system", content: "你是信息架构助手。只返回严格 JSON：{schemes:[{name,description,categories:[{name,description,existingId}]}]}。给出 3 套不同侧重点的方案，每套必须包含“待确认”。优先复用已有目录并填其 existingId。" },
+        { role: "user", content: JSON.stringify({ mode: state.aiMode, instruction, existing, sample }) }
+      ]);
+      const rawSchemes = BiliAiSchema.extractSchemes(res);
+      state.aiSchemes = rawSchemes.slice(0, 3).map((s, i) => {
+        const norm = BiliAiSchema.normalizeSchemeSource(s, i);
+        if (!norm.categories.some((c) => c.name === "待确认")) norm.categories.push({ name: "待确认", description: "人工确认" });
+        return norm;
+      }).filter((s) => s.categories.length > 0);
+      if (!state.aiSchemes.length) throw new Error("AI 未返回有效分类方案");
+      state.aiSchemeIndex = 0;
+      renderAiSchemes();
+      $("aiSchemesCard").classList.remove("is-hidden");
+      $("aiClassifyBtn").disabled = false;
+      $("aiStatusText").textContent = `已生成 ${state.aiSchemes.length} 套方案，请选择一套后点击“3. AI 逐项分类”`;
+    } catch (err) {
+      $("aiStatusText").textContent = err.message || "生成方案失败";
+      showToast(err.message || "生成方案失败", true);
+    } finally {
+      state.running = false;
+      $("aiPlanBtn").disabled = false;
+    }
+  }
+
+  function renderAiSchemes() {
+    $("aiSchemesList").innerHTML = state.aiSchemes.map((s, idx) => `
+      <button class="scheme-card ${idx === state.aiSchemeIndex ? "is-selected" : ""}" data-scheme-idx="${idx}" type="button">
+        <strong>${escapeHtml(s.name)}</strong>
+        <div class="muted">${escapeHtml(s.description || "")}</div>
+        <div class="muted" style="margin-top:6px;">分类：${s.categories.map((c) => escapeHtml(c.name)).join(" / ")}</div>
+      </button>
+    `).join("");
+  }
+
+  async function runAiClassify() {
+    const scheme = state.aiSchemes[state.aiSchemeIndex];
+    if (!scheme || state.running) return;
+    state.running = true;
+    $("aiClassifyBtn").disabled = true;
+    state.aiAssignments.clear();
+    state.aiSelected.clear();
+
+    try {
+      const catNames = scheme.categories.map((c) => c.name);
+      const batchSize = 35;
+      for (let i = 0; i < state.aiItems.length; i += batchSize) {
+        const slice = state.aiItems.slice(i, i + batchSize);
+        $("aiStatusText").textContent = `AI 正在分类 ${Math.min(i + batchSize, state.aiItems.length)}/${state.aiItems.length}…`;
+        const compact = slice.map((x) => state.aiMode === "favorites"
+          ? { id: String(x.aid), title: x.title, tname: x.tname, up: x.upper?.name || "" }
+          : { id: String(x.mid), name: x.name, sign: (x.sign || "").slice(0, 80) }
+        );
+        const res = await callAi([
+          { role: "system", content: "只返回严格 JSON：{items:[{id,category,confidence,reason}]}。category 必须来自给定列表，不确定放“待确认”，reason 不超 24 字。" },
+          { role: "user", content: JSON.stringify({ categories: catNames, items: compact }) }
+        ]);
+        for (const row of res?.items || []) {
+          const id = String(row.id ?? row.aid ?? row.mid ?? "");
+          if (!id) continue;
+          const cat = catNames.includes(row.category) && Number(row.confidence ?? 1) >= 0.65 ? row.category : "待确认";
+          state.aiAssignments.set(id, { category: cat, reason: String(row.reason || "") });
+          if (cat !== "待确认") state.aiSelected.add(id);
+        }
+      }
+      renderAiReview();
+      $("aiReviewCard").classList.remove("is-hidden");
+      $("aiExecuteBtn").disabled = state.aiSelected.size === 0;
+      $("aiStatusText").textContent = `分类完成：已自动勾选 ${state.aiSelected.size} 项可执行变更，请复核后执行`;
+    } catch (err) {
+      $("aiStatusText").textContent = err.message || "分类失败";
+      showToast(err.message || "分类失败", true);
+    } finally {
+      state.running = false;
+      $("aiClassifyBtn").disabled = false;
+    }
+  }
+
+  function renderAiReview() {
+    $("aiReviewSummary").textContent = `共 ${state.aiItems.length} 项 · 已选 ${state.aiSelected.size} 项`;
+    $("aiExecuteBtn").disabled = state.running || state.aiSelected.size === 0;
+    $("aiReviewList").innerHTML = state.aiItems.slice(0, 200).map((item) => {
+      const id = String(state.aiMode === "favorites" ? item.aid : item.mid);
+      const title = state.aiMode === "favorites" ? item.title : item.name;
+      const assign = state.aiAssignments.get(id) || { category: "待确认", reason: "" };
+      return `
+        <label class="row-item">
+          <input type="checkbox" data-ai-id="${escapeHtml(id)}" ${state.aiSelected.has(id) ? "checked" : ""}>
+          <div class="row-main">
+            <div class="row-title">${escapeHtml(title)}</div>
+            <div class="row-sub">${escapeHtml(assign.reason || "")}</div>
+          </div>
+          <div class="row-meta"><span class="pill pill-accent">${escapeHtml(assign.category)}</span></div>
+        </label>
+      `;
+    }).join("");
+  }
+
+  async function runAiExecute() {
+    if (!requireLogin() || state.running || !state.aiSelected.size) return;
+    const remain = updateCooldownUi();
+    if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
+    const mode = $("aiExecMode").value;
+    if (!confirm(`确认执行 ${state.aiSelected.size} 项 ${state.aiMode === "favorites" ? "收藏夹" : "关注分组"} 整理？\n执行前会自动记录回退快照。`)) return;
+
+    state.running = true;
+    $("aiExecuteBtn").disabled = true;
+    const scheme = state.aiSchemes[state.aiSchemeIndex];
+    const targetCache = new Map();
+    const verifiedOps = [];
+    let okCount = 0;
+    let failCount = 0;
+
+    try {
+      const ids = [...state.aiSelected];
+      for (let i = 0; i < ids.length; i += 1) {
+        const id = ids[i];
+        const assign = state.aiAssignments.get(id);
+        if (!assign || assign.category === "待确认") continue;
+        $("aiStatusText").textContent = `正在写入 ${i + 1}/${ids.length} → ${assign.category}…`;
+
+        if (state.aiMode === "favorites") {
+          const video = state.aiItems.find((v) => String(v.aid) === id);
+          if (!video) continue;
+          let targetId = targetCache.get(assign.category);
+          if (!targetId) {
+            const catDef = scheme.categories.find((c) => c.name === assign.category);
+            const existing = state.aiFolders.find((f) => f.id === Number(catDef?.existingId) || f.title === assign.category);
+            if (existing) targetId = existing.id;
+            else {
+              const created = await BiliBridge.bili("createFavoriteFolder", { title: assign.category, intro: catDef?.description || "" });
+              targetId = created.id;
+              state.aiFolders.push(created);
+            }
+            targetCache.set(assign.category, targetId);
+          }
+          const addRes = await BiliBridge.bili("modifyFavoriteResource", { aid: video.aid, addMediaIds: [targetId], delMediaIds: [] });
+          if (addRes.ok) {
+            const delIds = mode === "move" ? video.originalFolderIds.filter((fid) => fid !== targetId) : [];
+            if (delIds.length) {
+              await BiliBridge.bili("modifyFavoriteResource", { aid: video.aid, addMediaIds: [], delMediaIds: delIds });
+            }
+            okCount += 1;
+            verifiedOps.push({ aid: video.aid, added: [targetId], removed: delIds });
+          } else {
+            failCount += 1;
+          }
+        } else {
+          const user = state.aiItems.find((u) => String(u.mid) === id);
+          if (!user) continue;
+          let targetId = targetCache.get(assign.category);
+          if (targetId === undefined) {
+            const catDef = scheme.categories.find((c) => c.name === assign.category);
+            const existing = state.aiGroups.find((g) => g.id === Number(catDef?.existingId) || g.name === assign.category);
+            if (existing) targetId = existing.id;
+            else {
+              const created = await BiliBridge.bili("createFollowTag", { name: assign.category });
+              targetId = created.id;
+              state.aiGroups.push(created);
+            }
+            targetCache.set(assign.category, targetId);
+          }
+          const beforeTags = await BiliBridge.bili("getFollowTagMembership", { mid: user.mid });
+          const nextTags = mode === "move"
+            ? [...new Set([...beforeTags.filter((t) => t === -10), targetId])]
+            : [...new Set([...beforeTags.filter((t) => t !== 0), targetId])];
+          const res = await BiliBridge.bili("setFollowTags", { mid: user.mid, tagIds: nextTags });
+          if (res.ok) {
+            okCount += 1;
+            verifiedOps.push({ mid: user.mid, beforeTags });
+          } else {
+            failCount += 1;
+          }
+        }
+
+        const pace = BiliTaskSafety.nextDelay(state.safety, i + 1);
+        await BiliTaskSafety.sleep(pace.delay);
+      }
+
+      if (verifiedOps.length) {
+        state.rollbacks.unshift({
+          id: `rb_${Date.now()}`,
+          mode: state.aiMode,
+          createdAt: new Date().toLocaleString(),
+          ops: verifiedOps
+        });
+        state.rollbacks = state.rollbacks.slice(0, 20);
+        await BiliBridge.storageSet(KEYS.rollbacks, state.rollbacks);
+        renderRollbacks();
+      }
+      const msg = `AI 整理执行完成：成功 ${okCount}，失败 ${failCount}`;
+      $("aiStatusText").textContent = msg;
+      showToast(msg, failCount > 0);
+      await addLog(msg);
+    } catch (err) {
+      if (BiliTaskSafety.isRiskError(err)) await triggerCooldown(err.message);
+      showToast(err.message || "执行失败", true);
+    } finally {
+      state.running = false;
+      $("aiExecuteBtn").disabled = false;
+    }
+  }
+
+  async function cleanInvalidVideos() {
+    if (!state.aiInvalidItems.length || state.running) return;
+    if (!confirm(`确认从收藏夹中删除 ${state.aiInvalidItems.length} 个已失效视频？`)) return;
+    state.running = true;
+    let ok = 0;
+    try {
+      for (let i = 0; i < state.aiInvalidItems.length; i += 1) {
+        const v = state.aiInvalidItems[i];
+        $("aiStatusText").textContent = `正在清理失效视频 ${i + 1}/${state.aiInvalidItems.length}…`;
+        const res = await BiliBridge.bili("modifyFavoriteResource", { aid: v.aid, addMediaIds: [], delMediaIds: v.originalFolderIds });
+        if (res.ok) ok += 1;
+        await BiliTaskSafety.sleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay);
+      }
+      state.aiInvalidItems = [];
+      $("aiCleanInvalidBtn").classList.add("is-hidden");
+      showToast(`已清理 ${ok} 个失效视频`);
+      await addLog(`清理失效视频完成：${ok} 个`);
+    } catch (err) {
+      if (BiliTaskSafety.isRiskError(err)) await triggerCooldown(err.message);
+      showToast(err.message || "清理失败", true);
+    } finally {
+      state.running = false;
+    }
+  }
+
+  function renderRollbacks() {
+    const card = $("aiRollbackCard");
+    if (!state.rollbacks.length) {
+      card.classList.add("is-hidden");
+      return;
+    }
+    card.classList.remove("is-hidden");
+    $("aiRollbackList").innerHTML = state.rollbacks.map((rb) => `
+      <div class="row-item">
+        <div class="row-main">
+          <div class="row-title">${rb.mode === "favorites" ? "收藏夹整理" : "关注分组整理"} · ${rb.ops.length} 项变更</div>
+          <div class="row-sub">${escapeHtml(rb.createdAt)}</div>
+        </div>
+        <div class="row-meta">
+          <button class="btn btn-secondary" data-rb-run="${rb.id}" type="button">回退</button>
+          <button class="btn btn-ghost" data-rb-del="${rb.id}" type="button">删除</button>
+        </div>
+      </div>
+    `).join("");
+  }
+
+  async function executeRollback(id) {
+    const rb = state.rollbacks.find((r) => r.id === id);
+    if (!rb || state.running) return;
+    if (!confirm(`确认回退这批 ${rb.ops.length} 项变更？`)) return;
+    state.running = true;
+    let ok = 0;
+    try {
+      for (let i = 0; i < rb.ops.length; i += 1) {
+        const op = rb.ops[i];
+        $("aiStatusText").textContent = `正在回退 ${i + 1}/${rb.ops.length}…`;
+        if (rb.mode === "favorites") {
+          const res = await BiliBridge.bili("modifyFavoriteResource", { aid: op.aid, addMediaIds: op.removed || [], delMediaIds: op.added || [] });
+          if (res.ok) ok += 1;
+        } else {
+          const res = await BiliBridge.bili("setFollowTags", { mid: op.mid, tagIds: op.beforeTags || [0] });
+          if (res.ok) ok += 1;
+        }
+        await BiliTaskSafety.sleep(BiliTaskSafety.nextDelay(state.safety, i + 1).delay);
+      }
+      showToast(`回退完成：成功 ${ok}/${rb.ops.length}`);
+      await addLog(`回退完成（${rb.id}）：${ok}/${rb.ops.length}`);
+    } catch (err) {
+      showToast(err.message || "回退失败", true);
+    } finally {
+      state.running = false;
+    }
+  }
+
+  // ===== 初始化与事件绑定 =====
+  async function init() {
+    try {
+      const info = await BiliBridge.appInfo();
+      $("portableBadge").textContent = info.portable ? `便携模式 v${info.version}` : `${info.platform} v${info.version}`;
+      $("dataDirText").textContent = `数据目录：${info.dataDir}`;
+    } catch (_err) {}
+
+    const savedTheme = await BiliBridge.storageGet(KEYS.theme, "dark");
+    document.documentElement.dataset.theme = savedTheme;
+    $("themeSelect").value = savedTheme;
+
+    state.safety = BiliTaskSafety.normalizeSettings(await BiliBridge.storageGet(KEYS.safety, BiliTaskSafety.DEFAULTS));
+    $("safetyProfile").value = state.safety.profile;
+    $("safetyCooldown").value = String(state.safety.cooldownMinutes);
+
+    state.cooldown = await BiliBridge.storageGet(KEYS.cooldown, null);
+    updateCooldownUi();
+    setInterval(updateCooldownUi, 15000);
+
+    state.statsCache = await BiliBridge.storageGet(KEYS.statsCache, {}) || {};
+    state.logs = await BiliBridge.storageGet(KEYS.logs, []) || [];
+    $("logsList").textContent = state.logs.join("\n") || "暂无日志";
+    state.rollbacks = await BiliBridge.storageGet(KEYS.rollbacks, []) || [];
+
+    const savedAi = await BiliBridge.storageGet(KEYS.ai, null);
+    if (savedAi) state.aiSettings = { ...state.aiSettings, ...savedAi };
+    $("aiProvider").value = state.aiSettings.provider;
+    $("aiModel").value = state.aiSettings.model;
+    $("aiApiKey").value = state.aiSettings.apiKey || "";
+    $("aiBaseUrl").value = state.aiSettings.baseUrl || "";
+    $("aiBaseUrlWrap").classList.toggle("is-hidden", state.aiSettings.provider !== "custom");
+
+    await refreshSession();
+
+    // 导航
+    document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    $("openLoginBtn").addEventListener("click", openLoginModal);
+    $("closeLoginBtn").addEventListener("click", closeLoginModal);
+    $("logoutBtn").addEventListener("click", async () => {
+      if (!confirm("确认退出当前 B站账号？")) return;
+      await BiliBridge.logout();
+      await refreshSession();
+      showToast("已退出登录");
+    });
+
+    // 登录弹窗
+    document.querySelectorAll("[data-login-tab]").forEach((b) => b.addEventListener("click", () => switchLoginTab(b.dataset.loginTab)));
+    $("refreshQrBtn").addEventListener("click", loadQrCode);
+    $("copyQrUrlBtn").addEventListener("click", async () => {
+      if (!state.qrUrl) return;
+      await navigator.clipboard.writeText(state.qrUrl).catch(() => {});
+      showToast("已复制登录链接");
+    });
+    $("importCookieBtn").addEventListener("click", async () => {
+      const raw = $("cookieInput").value.trim();
+      if (!raw) return showToast("请粘贴 Cookie 内容", true);
+      try {
+        await BiliBridge.importCookie(raw);
+        $("cookieInput").value = "";
+        closeLoginModal();
+        await refreshSession();
+        showToast("Cookie 登录成功");
+        await addLog(`Cookie 导入登录成功：${state.session?.name || ""}`);
+      } catch (err) {
+        showToast(err.message || "Cookie 验证失败", true);
+      }
+    });
+
+    // 清理面板
+    $("scanBtn").addEventListener("click", runCleanupScan);
+    $("pauseBtn").addEventListener("click", () => { state.stopRequested = true; });
+    $("fanAction").addEventListener("change", renderCandidates);
+    $("selectAllBtn").addEventListener("click", () => {
+      state.candidates.forEach((c) => state.selected.add(c.mid));
+      renderCandidates();
+    });
+    $("clearSelectBtn").addEventListener("click", () => {
+      state.selected.clear();
+      renderCandidates();
+    });
+    $("candidateList").addEventListener("change", (e) => {
+      const mid = e.target?.dataset?.mid;
+      if (!mid) return;
+      if (e.target.checked) state.selected.add(mid);
+      else state.selected.delete(mid);
+      renderCandidates();
+    });
+    $("executeCleanupBtn").addEventListener("click", executeCleanupBatch);
+
+    // AI 整理面板
+    document.querySelectorAll("[data-ai-mode]").forEach((b) => b.addEventListener("click", () => {
+      state.aiMode = b.dataset.aiMode;
+      document.querySelectorAll("[data-ai-mode]").forEach((x) => x.classList.toggle("is-active", x.dataset.aiMode === state.aiMode));
+      state.aiItems = [];
+      state.aiSchemes = [];
+      $("aiSchemesCard").classList.add("is-hidden");
+      $("aiReviewCard").classList.add("is-hidden");
+      $("aiPlanBtn").disabled = true;
+      $("aiClassifyBtn").disabled = true;
+      $("aiExecuteBtn").disabled = true;
+      loadAiSources().catch(() => {});
+    }));
+    $("aiScanBtn").addEventListener("click", runAiScan);
+    $("aiPlanBtn").addEventListener("click", runAiPlan);
+    $("aiClassifyBtn").addEventListener("click", runAiClassify);
+    $("aiExecuteBtn").addEventListener("click", runAiExecute);
+    $("aiCleanInvalidBtn").addEventListener("click", cleanInvalidVideos);
+    $("aiSchemesList").addEventListener("click", (e) => {
+      const card = e.target.closest("[data-scheme-idx]");
+      if (!card) return;
+      state.aiSchemeIndex = Number(card.dataset.schemeIdx);
+      renderAiSchemes();
+    });
+    $("aiSelectAllBtn").addEventListener("click", () => {
+      state.aiItems.forEach((item) => {
+        const id = String(state.aiMode === "favorites" ? item.aid : item.mid);
+        if ((state.aiAssignments.get(id)?.category || "待确认") !== "待确认") state.aiSelected.add(id);
+      });
+      renderAiReview();
+    });
+    $("aiReviewList").addEventListener("change", (e) => {
+      const id = e.target?.dataset?.aiId;
+      if (!id) return;
+      if (e.target.checked) state.aiSelected.add(id);
+      else state.aiSelected.delete(id);
+      renderAiReview();
+    });
+    $("aiRollbackList").addEventListener("click", async (e) => {
+      const runId = e.target?.dataset?.rbRun;
+      const delId = e.target?.dataset?.rbDel;
+      if (runId) await executeRollback(runId);
+      if (delId) {
+        state.rollbacks = state.rollbacks.filter((r) => r.id !== delId);
+        await BiliBridge.storageSet(KEYS.rollbacks, state.rollbacks);
+        renderRollbacks();
+      }
+    });
+
+    // 设置面板
+    $("aiProvider").addEventListener("change", () => {
+      const p = $("aiProvider").value;
+      $("aiBaseUrlWrap").classList.toggle("is-hidden", p !== "custom");
+      const defaults = { deepseek: "deepseek-chat", openai: "gpt-4.1-mini", qwen: "qwen-plus", zhipu: "glm-4-flash", moonshot: "moonshot-v1-8k", ollama: "qwen2.5:7b" };
+      if (defaults[p]) $("aiModel").value = defaults[p];
+    });
+    $("saveAiBtn").addEventListener("click", async () => {
+      state.aiSettings = {
+        provider: $("aiProvider").value,
+        model: $("aiModel").value.trim(),
+        apiKey: $("aiApiKey").value.trim(),
+        baseUrl: $("aiBaseUrl").value.trim()
+      };
+      await BiliBridge.storageSet(KEYS.ai, state.aiSettings);
+      showToast("AI 配置已保存");
+    });
+    $("saveSafetyBtn").addEventListener("click", async () => {
+      state.safety = BiliTaskSafety.normalizeSettings({
+        profile: $("safetyProfile").value,
+        cooldownMinutes: Number($("safetyCooldown").value)
+      });
+      await BiliBridge.storageSet(KEYS.safety, state.safety);
+      const theme = $("themeSelect").value;
+      document.documentElement.dataset.theme = theme;
+      await BiliBridge.storageSet(KEYS.theme, theme);
+      showToast("设置已保存");
+    });
+    $("clearLogsBtn").addEventListener("click", async () => {
+      state.logs = [];
+      $("logsList").textContent = "暂无日志";
+      await BiliBridge.storageSet(KEYS.logs, []);
+    });
+  }
+
+  init().catch((err) => showToast(err.message || "初始化失败", true));
+})();

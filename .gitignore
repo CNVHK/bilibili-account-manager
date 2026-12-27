@@ -1,13 +1,24 @@
+# Node & Rust build artifacts
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Portable local runtime data
+data/
+
 # Browser and visual-test output
 .playwright-cli/
 output/
-extension/_metadata/
 timeline-check*/
 
 # Release binaries and signing material
 releases/*.zip
+releases/*.exe
+releases/*.apk
 *.crx
 *.pem
+*.keystore
+*.jks
 
 # Local product-design artifacts
 artifact.json

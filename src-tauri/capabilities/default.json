@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for B站管理助手",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

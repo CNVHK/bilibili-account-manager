@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const incremental = require("../extension/incremental-baseline.js");
+const incremental = require("../web/incremental-baseline.js");
 
 function video(aid, title, folderIds = [1]) {
   return { aid, title, intro: "intro", tags: ["tag"], tname: "科技", upper: { mid: "9", name: "UP" }, duration: 60, originalFolderIds: folderIds };

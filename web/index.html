@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>B站管理助手</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <div class="brand-mark">B</div>
+        <div class="brand-text">
+          <strong>B站管理助手</strong>
+          <span>免费开源 · 便携独立版</span>
+        </div>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-item is-active" data-tab="following" type="button">
+          <span class="nav-icon">◎</span><span>关注清理</span>
+        </button>
+        <button class="nav-item" data-tab="fans" type="button">
+          <span class="nav-icon">◈</span><span>粉丝清理</span>
+        </button>
+        <button class="nav-item" data-tab="ai" type="button">
+          <span class="nav-icon">✦</span><span>AI 整理</span>
+        </button>
+        <button class="nav-item" data-tab="settings" type="button">
+          <span class="nav-icon">⚙</span><span>设置与日志</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <div id="cooldownBadge" class="cooldown-badge is-hidden">冷却中</div>
+        <div id="portableBadge" class="portable-badge">便携模式</div>
+      </div>
+    </aside>
+
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">关注清理</h1>
+          <span id="pageSubtitle" class="muted">安全扫描、筛选并分批取消关注（每批上限 20，写后三次回查）</span>
+        </div>
+        <div class="account-bar">
+          <div id="accountChip" class="account-chip">
+            <img id="accountAvatar" class="avatar is-hidden" alt="">
+            <div class="account-meta">
+              <strong id="accountName">未登录</strong>
+              <span id="accountUid" class="muted">点击右侧登录 B站</span>
+            </div>
+          </div>
+          <button id="openLoginBtn" class="btn btn-primary" type="button">扫码登录</button>
+          <button id="logoutBtn" class="btn btn-ghost is-hidden" type="button">退出</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 关注 / 粉丝清理共用面板 -->
+        <section id="cleanupView" class="panel-stack">
+          <div class="card filter-card">
+            <div class="form-row">
+              <label>
+                <span>扫描范围</span>
+                <select id="scanLimit">
+                  <option value="100">前 100 个</option>
+                  <option value="500" selected>前 500 个</option>
+                  <option value="all">全部</option>
+                </select>
+              </label>
+              <label id="followerMaxWrap">
+                <span>粉丝数上限（低粉筛选）</span>
+                <input id="followerMax" type="number" min="0" value="1000" placeholder="留空不限">
+              </label>
+              <label id="mutualWrap">
+                <span>互关筛选</span>
+                <select id="mutualFilter">
+                  <option value="any">不限</option>
+                  <option value="nonMutual" selected>仅非互关</option>
+                  <option value="mutual">仅互关</option>
+                </select>
+              </label>
+              <label id="fanActionWrap" class="is-hidden">
+                <span>执行动作</span>
+                <select id="fanAction">
+                  <option value="removeFan" selected>移除粉丝</option>
+                  <option value="block">加入黑名单</option>
+                </select>
+              </label>
+              <label>
+                <span>关键词（逗号分隔）</span>
+                <input id="keywordInput" type="text" placeholder="昵称或签名关键词">
+              </label>
+              <label>
+                <span>白名单 UID（不处理）</span>
+                <input id="whitelistInput" type="text" placeholder="逗号分隔 UID">
+              </label>
+            </div>
+            <div class="action-bar">
+              <button id="scanBtn" class="btn btn-primary" type="button">开始扫描</button>
+              <button id="pauseBtn" class="btn btn-ghost" type="button" disabled>暂停</button>
+              <span id="scanStatusText" class="muted status-inline">准备就绪</span>
+            </div>
+            <div id="scanProgressWrap" class="progress-wrap is-hidden">
+              <div class="progress-track"><div id="scanProgressBar" class="progress-bar"></div></div>
+              <small id="scanProgressDetail" class="muted"></small>
+            </div>
+          </div>
+
+          <div class="card list-card">
+            <div class="list-header">
+              <div class="list-title">
+                <strong>候选列表</strong>
+                <span id="candidateCount" class="pill">0 项</span>
+                <span id="selectedCount" class="pill pill-accent">已选 0 项</span>
+              </div>
+              <div class="list-actions">
+                <button id="selectAllBtn" class="btn btn-ghost" type="button">全选</button>
+                <button id="clearSelectBtn" class="btn btn-ghost" type="button">清空</button>
+                <button id="executeCleanupBtn" class="btn btn-danger" type="button" disabled>执行清理（每批最多 20）</button>
+              </div>
+            </div>
+            <div id="candidateList" class="item-list empty-state">请先点击“开始扫描”获取候选账号</div>
+          </div>
+        </section>
+
+        <!-- AI 整理面板（收藏夹 / 关注分组） -->
+        <section id="aiView" class="panel-stack is-hidden">
+          <div class="card">
+            <div class="segment-bar">
+              <button class="segment is-active" data-ai-mode="favorites" type="button">AI 收藏夹整理</button>
+              <button class="segment" data-ai-mode="following" type="button">AI 关注分组整理</button>
+            </div>
+            <div class="form-row" style="margin-top:12px;">
+              <label>
+                <span id="aiSourceLabel">来源收藏夹</span>
+                <select id="aiSourceSelect"><option value="all">全部</option></select>
+              </label>
+              <label id="aiExecModeWrap">
+                <span>执行方式</span>
+                <select id="aiExecMode">
+                  <option value="move" selected>安全移动（先复制回查再删原位）</option>
+                  <option value="copy">仅复制 / 保留原分组</option>
+                </select>
+              </label>
+            </div>
+            <label style="display:block;margin-top:10px;">
+              <span>告诉 AI 你的整理要求</span>
+              <textarea id="aiInstruction" rows="2" placeholder="例如：按主题与实用场景合并分类，尽量复用已有收藏夹/分组，不确定的放入“待确认”。"></textarea>
+            </label>
+            <div class="action-bar" style="margin-top:12px;">
+              <button id="aiScanBtn" class="btn btn-primary" type="button">1. 扫描内容</button>
+              <button id="aiPlanBtn" class="btn btn-secondary" type="button" disabled>2. 生成 AI 方案</button>
+              <button id="aiClassifyBtn" class="btn btn-secondary" type="button" disabled>3. AI 逐项分类</button>
+              <button id="aiExecuteBtn" class="btn btn-danger" type="button" disabled>4. 执行写入</button>
+              <button id="aiCleanInvalidBtn" class="btn btn-ghost is-hidden" type="button">清理失效视频</button>
+            </div>
+            <p id="aiStatusText" class="muted" style="margin:10px 0 0;">免费无限项数 · 请在“设置”中配置你自己的 AI API Key 或本机 Ollama</p>
+          </div>
+
+          <div id="aiSchemesCard" class="card is-hidden">
+            <strong>选择一套 AI 分类方案</strong>
+            <div id="aiSchemesList" class="scheme-grid" style="margin-top:10px;"></div>
+          </div>
+
+          <div id="aiReviewCard" class="card is-hidden">
+            <div class="list-header">
+              <div class="list-title">
+                <strong>人工复核</strong>
+                <span id="aiReviewSummary" class="pill">0 项</span>
+              </div>
+              <div class="list-actions">
+                <button id="aiSelectAllBtn" class="btn btn-ghost" type="button">全选有效项</button>
+              </div>
+            </div>
+            <div id="aiReviewList" class="item-list"></div>
+          </div>
+
+          <div id="aiRollbackCard" class="card is-hidden">
+            <div class="list-header">
+              <strong>可回退历史快照</strong>
+              <span class="muted">仅撤销已验证成功的变更</span>
+            </div>
+            <div id="aiRollbackList" class="item-list"></div>
+          </div>
+        </section>
+
+        <!-- 设置与日志面板 -->
+        <section id="settingsView" class="panel-stack is-hidden">
+          <div class="card">
+            <h3>AI 服务配置（自带 Key / 本机 Ollama）</h3>
+            <div class="form-row" style="margin-top:10px;">
+              <label>
+                <span>服务商</span>
+                <select id="aiProvider">
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="qwen">通义千问 Qwen</option>
+                  <option value="zhipu">智谱 GLM</option>
+                  <option value="moonshot">月之暗面 Kimi</option>
+                  <option value="ollama">Ollama（本机免 Key）</option>
+                  <option value="custom">自定义 OpenAI 兼容</option>
+                </select>
+              </label>
+              <label>
+                <span>模型名称</span>
+                <input id="aiModel" type="text" value="deepseek-chat" placeholder="如 deepseek-chat / gpt-4.1-mini">
+              </label>
+              <label id="aiBaseUrlWrap" class="is-hidden">
+                <span>接口地址</span>
+                <input id="aiBaseUrl" type="text" placeholder="https://example.com/v1">
+              </label>
+              <label>
+                <span>API Key</span>
+                <input id="aiApiKey" type="password" autocomplete="off" placeholder="Ollama 可留空">
+              </label>
+            </div>
+            <div class="action-bar" style="margin-top:12px;">
+              <button id="saveAiBtn" class="btn btn-primary" type="button">保存 AI 配置</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>风控安全与外观</h3>
+            <div class="form-row" style="margin-top:10px;">
+              <label>
+                <span>写入节奏</span>
+                <select id="safetyProfile">
+                  <option value="balanced">均衡（约 2 秒/次，每 20 次休息）</option>
+                  <option value="conservative">稳健（约 3.2 秒/次，每 12 次休息）</option>
+                </select>
+              </label>
+              <label>
+                <span>风控冷却时长</span>
+                <select id="safetyCooldown">
+                  <option value="10">10 分钟</option>
+                  <option value="20" selected>20 分钟</option>
+                  <option value="30">30 分钟</option>
+                  <option value="60">60 分钟</option>
+                </select>
+              </label>
+              <label>
+                <span>界面主题</span>
+                <select id="themeSelect">
+                  <option value="dark">深色护眼</option>
+                  <option value="light">浅色清爽</option>
+                </select>
+              </label>
+            </div>
+            <div class="action-bar" style="margin-top:12px;">
+              <button id="saveSafetyBtn" class="btn btn-primary" type="button">保存设置</button>
+              <span id="dataDirText" class="muted status-inline"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="list-header">
+              <strong>运行日志</strong>
+              <button id="clearLogsBtn" class="btn btn-ghost" type="button">清空日志</button>
+            </div>
+            <div id="logsList" class="logs-box">暂无日志</div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 账号登录弹窗（B站扫码登录 + Cookie 导入） -->
+  <div id="loginModal" class="modal is-hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h2 id="loginModalTitle">登录 B站账号</h2>
+        <button id="closeLoginBtn" class="btn btn-ghost" type="button">✕</button>
+      </div>
+      <div class="segment-bar">
+        <button class="segment is-active" data-login-tab="qr" type="button">B站 App 扫码登录</button>
+        <button class="segment" data-login-tab="cookie" type="button">Cookie 一键导入</button>
+      </div>
+
+      <div id="loginQrPane" class="login-pane">
+        <div id="qrBox" class="qr-box">正在获取二维码…</div>
+        <p id="qrStatusText" class="muted" style="text-align:center;">请使用手机 B站 App 扫描二维码</p>
+        <div class="action-bar" style="justify-content:center;">
+          <button id="refreshQrBtn" class="btn btn-secondary" type="button">刷新二维码</button>
+          <button id="copyQrUrlBtn" class="btn btn-ghost" type="button">复制登录链接</button>
+        </div>
+      </div>
+
+      <div id="loginCookiePane" class="login-pane is-hidden">
+        <p class="muted">适合手机端单机使用：粘贴包含 <code>SESSDATA</code> 与 <code>bili_jct</code> 的 Cookie 字符串。</p>
+        <textarea id="cookieInput" rows="4" spellcheck="false" placeholder="SESSDATA=xxx; bili_jct=xxx; DedeUserID=xxx"></textarea>
+        <div class="action-bar" style="margin-top:10px;">
+          <button id="importCookieBtn" class="btn btn-primary" type="button">验证并登录</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="bridge.js"></script>
+  <script src="task-safety.js"></script>
+  <script src="incremental-baseline.js"></script>
+  <script src="ai-schema.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

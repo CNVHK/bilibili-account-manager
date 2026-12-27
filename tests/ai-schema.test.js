@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const schema = require("../extension/ai-schema.js");
+const schema = require("../web/ai-schema.js");
 
 function normalized(payload) {
   return schema.extractSchemes(payload).map(schema.normalizeSchemeSource);

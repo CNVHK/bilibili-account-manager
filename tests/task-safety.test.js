@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const safety = require("../extension/task-safety.js");
+const safety = require("../web/task-safety.js");
 
 test("recognizes B站 risk-control responses", () => {
   assert.equal(safety.isRiskError({ code: -412, message: "请求被拦截" }), true);

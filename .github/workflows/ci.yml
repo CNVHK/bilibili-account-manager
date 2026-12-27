@@ -1,4 +1,4 @@
-name: Extension checks
+name: CI Checks
 
 on:
   push:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  js-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,3 +17,10 @@ jobs:
           node-version: 22
       - run: npm test
       - run: npm run check
+
+  rust-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --lib --manifest-path src-tauri/Cargo.toml
