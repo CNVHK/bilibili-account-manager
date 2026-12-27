@@ -341,6 +341,36 @@ html, body {
 }
 .card h3 { margin: 0; font-size: 15px; }
 
+.preset-section { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+.preset-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.preset-label { font-size: 13px; font-weight: 600; color: var(--ink); }
+.preset-bar { display: flex; flex-wrap: wrap; gap: 8px; }
+.preset-chip {
+  padding: 6px 13px; border-radius: 999px; border: 1px solid var(--line);
+  background: var(--control-bg); color: var(--muted); font: inherit; font-size: 12px;
+  cursor: pointer; transition: background .15s, color .15s, border-color .15s;
+}
+.preset-chip:hover { color: var(--ink); border-color: var(--line-strong); }
+.preset-chip.is-active {
+  background: var(--accent-soft); color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent); font-weight: 600;
+}
+
+.advanced-details {
+  margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-md);
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--surface-soft) 65%, transparent);
+}
+.advanced-details summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); user-select: none;
+}
+.advanced-details[open] summary { color: var(--accent); }
+.check-group { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; }
+.inline-check {
+  display: inline-flex; flex-direction: row; align-items: center; gap: 6px;
+  font-size: 12px; color: var(--ink); cursor: pointer;
+}
+.inline-check input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+
 .form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; }
 .form-row label, .block-label {
   display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted);

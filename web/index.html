@@ -60,6 +60,23 @@
         <!-- 关注 / 粉丝清理共用面板 -->
         <section id="cleanupView" class="panel-stack">
           <div class="card filter-card">
+            <!-- 关注清理一键模式切换 -->
+            <div id="followingPresetWrap" class="preset-section">
+              <div class="preset-head">
+                <span class="preset-label">清理模式（一键切换）</span>
+                <span id="presetHint" class="muted">按粉丝数量区间筛选，速度较快</span>
+              </div>
+              <div class="preset-bar" id="followingPresetBar" role="radiogroup" aria-label="关注清理模式">
+                <button class="preset-chip is-active" data-preset="smallCreator" type="button">低粉关注</button>
+                <button class="preset-chip" data-preset="inactive" type="button">长期断更</button>
+                <button class="preset-chip" data-preset="neverPosted" type="button">从未投稿 / 少视频</button>
+                <button class="preset-chip" data-preset="nonMutual" type="button">单向未互关</button>
+                <button class="preset-chip" data-preset="abnormal" type="button">异常 / 封禁号</button>
+                <button class="preset-chip" data-preset="custom" type="button">自定义组合</button>
+              </div>
+            </div>
+
+            <!-- 常用筛选条件 -->
             <div class="form-row">
               <label>
                 <span>扫描范围</span>
@@ -67,17 +84,34 @@
                   <option value="100">前 100 个</option>
                   <option value="500" selected>前 500 个</option>
                   <option value="all">全部</option>
+                  <option value="custom">自定义数量</option>
                 </select>
               </label>
+              <label id="customLimitWrap" class="is-hidden">
+                <span>自定义扫描数量</span>
+                <input id="customLimit" type="number" min="1" max="50000" value="1000">
+              </label>
+              <label id="followerMinWrap">
+                <span>粉丝数下限</span>
+                <input id="followerMin" type="number" min="0" value="0" placeholder="0">
+              </label>
               <label id="followerMaxWrap">
-                <span>粉丝数上限（低粉筛选）</span>
+                <span>粉丝数上限（留空不限）</span>
                 <input id="followerMax" type="number" min="0" value="1000" placeholder="留空不限">
+              </label>
+              <label id="inactiveDaysWrap">
+                <span>未更新天数 ≥（0 表示不限）</span>
+                <input id="inactiveDays" type="number" min="0" max="10000" value="0" placeholder="如 180">
+              </label>
+              <label id="totalPostsMaxWrap">
+                <span>总视频数 ≤（留空不限）</span>
+                <input id="totalPostsMax" type="number" min="0" max="100000" value="" placeholder="如 0 或 5">
               </label>
               <label id="mutualWrap">
                 <span>互关筛选</span>
                 <select id="mutualFilter">
-                  <option value="any">不限</option>
-                  <option value="nonMutual" selected>仅非互关</option>
+                  <option value="any" selected>不限</option>
+                  <option value="nonMutual">仅非互关</option>
                   <option value="mutual">仅互关</option>
                 </select>
               </label>
@@ -88,15 +122,87 @@
                   <option value="block">加入黑名单</option>
                 </select>
               </label>
-              <label>
-                <span>关键词（逗号分隔）</span>
-                <input id="keywordInput" type="text" placeholder="昵称或签名关键词">
-              </label>
-              <label>
-                <span>白名单 UID（不处理）</span>
-                <input id="whitelistInput" type="text" placeholder="逗号分隔 UID">
+              <label id="fanThresholdWrap" class="is-hidden">
+                <span>风险评分阈值 ≥</span>
+                <input id="riskThreshold" type="number" min="1" max="10" value="3">
               </label>
             </div>
+
+            <!-- 高级筛选折叠区 -->
+            <details id="advancedFilterDetails" class="advanced-details">
+              <summary>高级筛选条件（关键词 / 近期投稿 / 认证 / 特别关注 / 异常账号 / 白名单）</summary>
+              <div class="form-row" style="margin-top:10px;">
+                <label>
+                  <span>条件匹配方式</span>
+                  <select id="matchMode">
+                    <option value="all" selected>满足全部已启用条件</option>
+                    <option value="any">满足任一条件即可</option>
+                  </select>
+                </label>
+                <label>
+                  <span>未知数据策略</span>
+                  <select id="unknownPolicy">
+                    <option value="exclude" selected>排除未知（更安全）</option>
+                    <option value="include">保留未知供人工复核</option>
+                  </select>
+                </label>
+                <label>
+                  <span>跳过前 N 个账号</span>
+                  <input id="skipCount" type="number" min="0" max="50000" value="0">
+                </label>
+                <label>
+                  <span>包含关键词（逗号分隔）</span>
+                  <input id="keywordInput" type="text" placeholder="昵称或签名命中其一">
+                </label>
+                <label>
+                  <span>排除关键词（命中则跳过）</span>
+                  <input id="excludeKeywordInput" type="text" placeholder="不清理包含这些词的账号">
+                </label>
+                <label id="officialWrap">
+                  <span>认证状态</span>
+                  <select id="officialFilter">
+                    <option value="any" selected>不限</option>
+                    <option value="unverified">仅未认证</option>
+                    <option value="verified">仅已认证</option>
+                  </select>
+                </label>
+                <label id="specialWrap">
+                  <span>特别关注</span>
+                  <select id="specialFilter">
+                    <option value="exclude" selected>排除特别关注（推荐）</option>
+                    <option value="any">不限</option>
+                    <option value="only">仅特别关注</option>
+                  </select>
+                </label>
+                <label id="recentWindowWrap">
+                  <span>近期统计窗口（天）</span>
+                  <input id="recentWindow" type="number" min="1" max="3650" value="90">
+                </label>
+                <label id="recentPostMaxWrap">
+                  <span>近期投稿数 ≤（留空不限）</span>
+                  <input id="recentPostMax" type="number" min="0" max="1000" value="" placeholder="如 0 或 1">
+                </label>
+                <label id="ratioMinWrap">
+                  <span>关注/粉丝比 ≥（0 不限）</span>
+                  <input id="ratioMin" type="number" min="0" step="0.5" value="0" placeholder="如 5">
+                </label>
+                <label>
+                  <span>白名单 UID（绝不处理）</span>
+                  <input id="whitelistInput" type="text" placeholder="逗号分隔 UID">
+                </label>
+              </div>
+              <div class="check-group" id="followingChecksWrap">
+                <label class="inline-check"><input id="neverPostedInput" type="checkbox"><span>仅筛选从未投稿（0 视频）</span></label>
+                <label class="inline-check"><input id="abnormalOnlyInput" type="checkbox"><span>仅筛选账号状态异常 / 封禁</span></label>
+              </div>
+              <div class="check-group is-hidden" id="fanChecksWrap">
+                <label class="inline-check"><input id="riskDefaultAvatar" type="checkbox" checked><span>默认头像 +1 分</span></label>
+                <label class="inline-check"><input id="riskBlankSign" type="checkbox" checked><span>空签名 +1 分</span></label>
+                <label class="inline-check"><input id="riskContact" type="checkbox" checked><span>疑似引流联系方式 +2 分</span></label>
+                <label class="inline-check"><input id="riskVerifiedDiscount" type="checkbox" checked><span>已认证账号减分保护</span></label>
+              </div>
+            </details>
+
             <div class="action-bar">
               <button id="scanBtn" class="btn btn-primary" type="button">开始扫描</button>
               <button id="pauseBtn" class="btn btn-ghost" type="button" disabled>暂停</button>

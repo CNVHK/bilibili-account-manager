@@ -161,9 +161,21 @@
 
     if (tab === "following" || tab === "fans") {
       const isFans = tab === "fans";
+      $("followingPresetWrap").classList.toggle("is-hidden", isFans);
+      $("followerMinWrap").classList.toggle("is-hidden", isFans);
       $("followerMaxWrap").classList.toggle("is-hidden", isFans);
+      $("inactiveDaysWrap").classList.toggle("is-hidden", isFans);
+      $("totalPostsMaxWrap").classList.toggle("is-hidden", isFans);
       $("mutualWrap").classList.toggle("is-hidden", isFans);
+      $("officialWrap").classList.toggle("is-hidden", isFans);
+      $("specialWrap").classList.toggle("is-hidden", isFans);
+      $("recentWindowWrap").classList.toggle("is-hidden", isFans);
+      $("recentPostMaxWrap").classList.toggle("is-hidden", isFans);
+      $("ratioMinWrap").classList.toggle("is-hidden", isFans);
+      $("followingChecksWrap").classList.toggle("is-hidden", isFans);
       $("fanActionWrap").classList.toggle("is-hidden", !isFans);
+      $("fanThresholdWrap").classList.toggle("is-hidden", !isFans);
+      $("fanChecksWrap").classList.toggle("is-hidden", !isFans);
       if (prevTab !== tab && (prevTab === "following" || prevTab === "fans")) {
         state.candidates = [];
         state.selected.clear();
@@ -262,41 +274,206 @@
     else stopQrPolling();
   }
 
-  // ===== 关注 / 粉丝清理 =====
+  // ===== 关注 / 粉丝清理（多模式预设 + 完整筛选引擎） =====
+  const FOLLOWING_PRESETS = {
+    smallCreator: {
+      hint: "按粉丝数区间筛选低粉账号，仅补查粉丝数，速度较快",
+      values: { followerMin: "0", followerMax: "1000", inactiveDays: "0", totalPostsMax: "", mutualFilter: "any", neverPosted: false, abnormalOnly: false, recentPostMax: "", ratioMin: "0", specialFilter: "exclude", officialFilter: "any" }
+    },
+    inactive: {
+      hint: "自动补查公开投稿记录，筛选超过 180 天未更新视频的断更账号",
+      values: { followerMin: "0", followerMax: "", inactiveDays: "180", totalPostsMax: "", mutualFilter: "any", neverPosted: false, abnormalOnly: false, recentPostMax: "", ratioMin: "0", specialFilter: "exclude", officialFilter: "any" }
+    },
+    neverPosted: {
+      hint: "自动补查公开投稿数，筛选从未投稿（0 视频）的账号（也可改总视频数上限）",
+      values: { followerMin: "0", followerMax: "", inactiveDays: "0", totalPostsMax: "0", mutualFilter: "any", neverPosted: true, abnormalOnly: false, recentPostMax: "", ratioMin: "0", specialFilter: "exclude", officialFilter: "any" }
+    },
+    nonMutual: {
+      hint: "仅筛选单向关注（未互关）且非特别关注的账号，无需补查资料，极速扫描",
+      values: { followerMin: "0", followerMax: "", inactiveDays: "0", totalPostsMax: "", mutualFilter: "nonMutual", neverPosted: false, abnormalOnly: false, recentPostMax: "", ratioMin: "0", specialFilter: "exclude", officialFilter: "any" }
+    },
+    abnormal: {
+      hint: "自动补查账号公开状态，筛选异常或被封禁的账号",
+      values: { followerMin: "0", followerMax: "", inactiveDays: "0", totalPostsMax: "", mutualFilter: "any", neverPosted: false, abnormalOnly: true, recentPostMax: "", ratioMin: "0", specialFilter: "exclude", officialFilter: "any" }
+    },
+    custom: {
+      hint: "自由组合粉丝数、未更新天数、总视频数、关键词与高级条件",
+      values: null
+    }
+  };
+
+  function applyFollowingPreset(presetKey) {
+    const def = FOLLOWING_PRESETS[presetKey] || FOLLOWING_PRESETS.custom;
+    document.querySelectorAll("#followingPresetBar .preset-chip").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.preset === presetKey);
+    });
+    $("presetHint").textContent = def.hint;
+    if (!def.values) {
+      $("advancedFilterDetails").open = true;
+      return;
+    }
+    const v = def.values;
+    $("followerMin").value = v.followerMin;
+    $("followerMax").value = v.followerMax;
+    $("inactiveDays").value = v.inactiveDays;
+    $("totalPostsMax").value = v.totalPostsMax;
+    $("mutualFilter").value = v.mutualFilter;
+    $("neverPostedInput").checked = v.neverPosted;
+    $("abnormalOnlyInput").checked = v.abnormalOnly;
+    $("recentPostMax").value = v.recentPostMax;
+    $("ratioMin").value = v.ratioMin;
+    $("specialFilter").value = v.specialFilter;
+    $("officialFilter").value = v.officialFilter;
+  }
+
+  function readCleanupCriteria() {
+    const numOrNull = (id) => {
+      const raw = $(id).value.trim();
+      if (raw === "") return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const limitVal = $("scanLimit").value;
+    const maxScan = limitVal === "all"
+      ? Number.POSITIVE_INFINITY
+      : limitVal === "custom"
+        ? Math.max(1, Number($("customLimit").value) || 1000)
+        : Number(limitVal);
+    return {
+      maxScan,
+      skipCount: Math.max(0, Number($("skipCount").value) || 0),
+      matchMode: $("matchMode").value,
+      unknownPolicy: $("unknownPolicy").value,
+      followerMin: numOrNull("followerMin"),
+      followerMax: numOrNull("followerMax"),
+      inactiveDays: Math.max(0, Number($("inactiveDays").value) || 0),
+      totalPostsMax: numOrNull("totalPostsMax"),
+      neverPosted: $("neverPostedInput").checked,
+      recentWindow: Math.max(1, Number($("recentWindow").value) || 90),
+      recentPostMax: numOrNull("recentPostMax"),
+      ratioMin: Math.max(0, Number.parseFloat($("ratioMin").value) || 0),
+      abnormalOnly: $("abnormalOnlyInput").checked,
+      mutualFilter: $("mutualFilter").value,
+      officialFilter: $("officialFilter").value,
+      specialFilter: $("specialFilter").value,
+      includeKeywords: parseCsv($("keywordInput").value),
+      excludeKeywords: parseCsv($("excludeKeywordInput").value),
+      whitelist: new Set(parseCsv($("whitelistInput").value)),
+      riskThreshold: Math.max(1, Number($("riskThreshold").value) || 3),
+      riskDefaultAvatar: $("riskDefaultAvatar").checked,
+      riskBlankSign: $("riskBlankSign").checked,
+      riskContact: $("riskContact").checked,
+      riskVerifiedDiscount: $("riskVerifiedDiscount").checked
+    };
+  }
+
+  function needsDetailLookup(c) {
+    return c.inactiveDays > 0 || c.totalPostsMax !== null || c.neverPosted || c.recentPostMax !== null || c.ratioMin > 0 || c.abnormalOnly;
+  }
+
+  function needsFollowerLookup(c) {
+    return c.followerMax !== null || (c.followerMin !== null && c.followerMin > 0);
+  }
+
   function parseCsv(text) {
     return String(text || "").split(/[,，\n]/).map((s) => s.trim().toLowerCase()).filter(Boolean);
   }
 
-  function scoreFanRisk(item, extraKeywords) {
-    const keywords = [...new Set([...DEFAULT_RISK_KW, ...extraKeywords])];
+  function scoreFanRisk(item, c) {
+    const keywords = [...new Set([...DEFAULT_RISK_KW, ...c.includeKeywords])];
     const haystack = `${item.name} ${item.sign}`.toLowerCase();
+    if (c.excludeKeywords.some((kw) => haystack.includes(kw))) return { score: 0, reasons: [] };
     const reasons = [];
     let score = 0;
     const hit = keywords.find((kw) => haystack.includes(kw));
-    if (hit) { score += 2; reasons.push(`命中关键词“${hit}”`); }
-    if (/noface|default/i.test(item.face || "")) { score += 1; reasons.push("默认头像"); }
-    if (!String(item.sign || "").trim()) { score += 1; reasons.push("空签名"); }
-    if (/(vx|微信|wx|qq|加我|主页|置顶|联系)/i.test(item.sign || "")) { score += 2; reasons.push("疑似引流签名"); }
-    if (item.officialType >= 0) { score = Math.max(0, score - 2); }
+    if (hit) { score += 2; reasons.push(`命中“${hit}”`); }
+    if (c.riskDefaultAvatar && /noface|default/i.test(item.face || "")) { score += 1; reasons.push("默认头像"); }
+    if (c.riskBlankSign && !String(item.sign || "").trim()) { score += 1; reasons.push("空签名"); }
+    if (c.riskContact && /(vx|微信|wx|qq|加我|主页|置顶|联系)/i.test(item.sign || "")) { score += 2; reasons.push("疑似引流"); }
+    if (c.riskVerifiedDiscount && item.officialType >= 0) { score = Math.max(0, score - 2); }
     return { score, reasons };
   }
 
-  function matchesFollowing(item, maxFollower, mutualFilter, keywords) {
-    const reasons = [];
-    if (mutualFilter === "nonMutual" && item.attribute === 6) return null;
-    if (mutualFilter === "mutual" && item.attribute !== 6) return null;
-    if (Number.isFinite(maxFollower) && maxFollower >= 0) {
-      if (item.follower === null || item.follower > maxFollower) return null;
-      reasons.push(`粉丝 ${item.follower}`);
+  function evaluateFollowing(item, c) {
+    const hay = `${item.name} ${item.sign}`.toLowerCase();
+    if (c.excludeKeywords.some((kw) => hay.includes(kw))) return null;
+    if (c.specialFilter === "exclude" && item.special === 1) return null;
+    if (c.specialFilter === "only" && item.special !== 1) return null;
+
+    const rules = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (c.followerMax !== null || (c.followerMin !== null && c.followerMin > 0)) {
+      const min = c.followerMin ?? 0;
+      const max = c.followerMax ?? Number.POSITIVE_INFINITY;
+      const val = item.follower === null || item.follower === undefined
+        ? null
+        : item.follower >= min && item.follower <= max;
+      rules.push({ val, reason: item.follower == null ? "粉丝未知" : `粉丝 ${item.follower}` });
     }
-    if (keywords.length) {
-      const hay = `${item.name} ${item.sign}`.toLowerCase();
-      const hit = keywords.find((kw) => hay.includes(kw));
-      if (!hit) return null;
-      reasons.push(`命中“${hit}”`);
+    if (c.mutualFilter !== "any") {
+      const isMutual = item.attribute === 6;
+      const ok = c.mutualFilter === "mutual" ? isMutual : !isMutual;
+      rules.push({ val: ok, reason: isMutual ? "互关" : "非互关" });
     }
-    if (!reasons.length) reasons.push(item.attribute === 6 ? "互相关注" : "单向关注");
-    return reasons;
+    if (c.officialFilter !== "any") {
+      const verified = item.officialType >= 0;
+      const ok = c.officialFilter === "verified" ? verified : !verified;
+      rules.push({ val: ok, reason: verified ? "已认证" : "未认证" });
+    }
+    if (c.includeKeywords.length) {
+      const hit = c.includeKeywords.find((kw) => hay.includes(kw));
+      rules.push({ val: Boolean(hit), reason: hit ? `命中“${hit}”` : "" });
+    }
+    if (c.inactiveDays > 0) {
+      let val = null;
+      let reason = "最近投稿未知";
+      if (item.lastPostAt) {
+        const days = Math.floor((nowSec - item.lastPostAt) / 86400);
+        val = days >= c.inactiveDays;
+        reason = `${days} 天未更新`;
+      } else if (item.neverPosted === true) {
+        val = true;
+        reason = "从未投稿";
+      }
+      rules.push({ val, reason });
+    }
+    if (c.neverPosted) {
+      rules.push({ val: item.neverPosted ?? null, reason: item.neverPosted === true ? "从未投稿(0视频)" : "有投稿" });
+    }
+    if (c.totalPostsMax !== null) {
+      const val = item.totalPosts == null ? null : item.totalPosts <= c.totalPostsMax;
+      rules.push({ val, reason: item.totalPosts == null ? "视频数未知" : `共 ${item.totalPosts} 视频` });
+    }
+    if (c.recentPostMax !== null) {
+      const cutoff = nowSec - c.recentWindow * 86400;
+      const count = item.activityKnown ? (item.postTimestamps || []).filter((ts) => ts >= cutoff).length : null;
+      const val = count == null ? null : count <= c.recentPostMax;
+      rules.push({ val, reason: count == null ? "近期投稿未知" : `近${c.recentWindow}天 ${count} 稿` });
+    }
+    if (c.ratioMin > 0) {
+      const ratio = item.follower === 0 && item.following > 0
+        ? Number.POSITIVE_INFINITY
+        : item.follower > 0 && item.following != null
+          ? item.following / item.follower
+          : null;
+      const val = ratio == null ? null : ratio >= c.ratioMin;
+      rules.push({ val, reason: ratio == null ? "关粉比未知" : `关粉比 ${Number.isFinite(ratio) ? ratio.toFixed(1) : "∞"}` });
+    }
+    if (c.abnormalOnly) {
+      rules.push({ val: item.isAbnormal ?? null, reason: item.isAbnormal ? "账号异常/封禁" : "状态正常" });
+    }
+
+    if (!rules.length) {
+      return [item.attribute === 6 ? "互相关注" : "单向关注"];
+    }
+
+    const resolve = (v) => (v === null ? c.unknownPolicy === "include" : Boolean(v));
+    const matched = c.matchMode === "any"
+      ? rules.some((r) => resolve(r.val))
+      : rules.every((r) => resolve(r.val));
+    if (!matched) return null;
+    return rules.filter((r) => resolve(r.val) && r.reason).map((r) => r.reason);
   }
 
   function renderCandidates() {
@@ -352,34 +529,47 @@
     renderCandidates();
 
     const kind = state.tab === "fans" ? "fans" : "following";
-    const limitVal = $("scanLimit").value;
-    const maxScan = limitVal === "all" ? Number.POSITIVE_INFINITY : Number(limitVal);
-    const maxFollowerRaw = $("followerMax").value.trim();
-    const maxFollower = maxFollowerRaw === "" ? Number.NaN : Number(maxFollowerRaw);
-    const mutualFilter = $("mutualFilter").value;
-    const keywords = parseCsv($("keywordInput").value);
-    const whitelist = new Set(parseCsv($("whitelistInput").value));
+    const c = readCleanupCriteria();
+    const needDetail = kind === "following" && needsDetailLookup(c);
+    const needFollower = kind === "following" && !needDetail && needsFollowerLookup(c);
 
-    let page = 1;
+    let page = Math.floor(c.skipCount / 50) + 1;
+    let skipInFirstPage = c.skipCount % 50;
     let scanned = 0;
     let lookupCount = 0;
 
     try {
-      while (!state.stopRequested && scanned < maxScan) {
-        $("scanStatusText").textContent = `正在读取第 ${page} 页…`;
+      while (!state.stopRequested && scanned < c.maxScan) {
+        $("scanStatusText").textContent = `正在读取第 ${page} 页${needDetail ? "（含公开投稿资料补查）" : ""}…`;
         const res = await BiliBridge.bili("getRelationsPage", { kind, page, pageSize: 50 });
-        const items = res.list || [];
-        const total = Math.min(res.total || items.length, maxScan);
-        if (!items.length) break;
+        const rawItems = res.list || [];
+        const items = skipInFirstPage > 0 ? rawItems.slice(skipInFirstPage) : rawItems;
+        skipInFirstPage = 0;
+        const total = Math.min(Math.max(0, (res.total || rawItems.length) - c.skipCount), c.maxScan);
+        if (!rawItems.length) break;
 
-        for (const item of items) {
-          if (state.stopRequested || scanned >= maxScan) break;
+        for (let item of items) {
+          if (state.stopRequested || scanned >= c.maxScan) break;
           scanned += 1;
-          if (whitelist.has(item.mid)) continue;
+          if (c.whitelist.has(item.mid)) continue;
 
-          if (kind === "following" && Number.isFinite(maxFollower) && item.follower === null) {
+          if (needDetail) {
             const cached = state.statsCache[item.mid];
-            if (cached && Date.now() - cached.fetchedAt <= CACHE_TTL) {
+            if (cached && cached.hasDetail && Date.now() - cached.fetchedAt <= CACHE_TTL) {
+              item = { ...item, ...cached };
+            } else {
+              const weight = lookupCount >= 300 ? 1.8 : 1.2;
+              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
+              if (!(await interruptibleSleep(pace.delay))) break;
+              $("scanStatusText").textContent = `正在补查公开资料：${item.name}…`;
+              const detail = await BiliBridge.bili("getAccountDetail", { mid: item.mid });
+              item = { ...item, ...detail };
+              lookupCount += 1;
+              state.statsCache[item.mid] = { ...detail, hasDetail: true, fetchedAt: Date.now() };
+            }
+          } else if (needFollower && item.follower === null) {
+            const cached = state.statsCache[item.mid];
+            if (cached && cached.follower != null && Date.now() - cached.fetchedAt <= CACHE_TTL) {
               item.follower = cached.follower;
             } else {
               const weight = lookupCount >= 500 ? 1.5 : 1;
@@ -388,16 +578,16 @@
               const stat = await BiliBridge.bili("getRelationStat", { mid: item.mid });
               item.follower = stat.follower;
               lookupCount += 1;
-              state.statsCache[item.mid] = { follower: stat.follower, fetchedAt: Date.now() };
+              state.statsCache[item.mid] = { ...(cached || {}), follower: stat.follower, following: stat.following, fetchedAt: Date.now() };
             }
           }
 
           if (kind === "following") {
-            const reasons = matchesFollowing(item, maxFollower, mutualFilter, keywords);
+            const reasons = evaluateFollowing(item, c);
             if (reasons) state.candidates.push({ ...item, reason: reasons.join(" · ") });
           } else {
-            const { score, reasons } = scoreFanRisk(item, keywords);
-            if (score >= 2) state.candidates.push({ ...item, reason: `风险 ${score} · ${reasons.join("、")}` });
+            const { score, reasons } = scoreFanRisk(item, c);
+            if (score >= c.riskThreshold) state.candidates.push({ ...item, reason: `风险 ${score} · ${reasons.join("、")}` });
           }
 
           const pct = total > 0 ? Math.min(100, Math.round((scanned / total) * 100)) : 0;
@@ -406,7 +596,7 @@
         }
 
         renderCandidates();
-        if (items.length < 50) break;
+        if (rawItems.length < 50) break;
         page += 1;
         if (!(await interruptibleSleep(350))) break;
       }
@@ -1045,7 +1235,21 @@
       }
     });
 
-    // 清理面板
+    // 清理面板（模式切换 + 自定义扫描数量）
+    $("followingPresetBar").addEventListener("click", (e) => {
+      const btn = e.target.closest(".preset-chip");
+      if (!btn) return;
+      applyFollowingPreset(btn.dataset.preset);
+    });
+    $("scanLimit").addEventListener("change", () => {
+      $("customLimitWrap").classList.toggle("is-hidden", $("scanLimit").value !== "custom");
+    });
+    for (const id of ["followerMin", "followerMax", "inactiveDays", "totalPostsMax", "mutualFilter", "neverPostedInput", "abnormalOnlyInput", "recentPostMax", "ratioMin", "officialFilter", "specialFilter"]) {
+      $(id).addEventListener("change", () => {
+        document.querySelectorAll("#followingPresetBar .preset-chip").forEach((b) => b.classList.toggle("is-active", b.dataset.preset === "custom"));
+        $("presetHint").textContent = FOLLOWING_PRESETS.custom.hint;
+      });
+    }
     $("scanBtn").addEventListener("click", runCleanupScan);
     $("pauseBtn").addEventListener("click", () => { state.stopRequested = true; });
     $("fanAction").addEventListener("change", renderCandidates);
