@@ -43,20 +43,26 @@ jobs:
           java-version: 17
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-      - name: Install NDK
+          targets: aarch64-linux-android
+      - name: Configure preinstalled Android SDK & NDK
         run: |
-          sdkmanager "ndk;26.3.11579264" "platforms;android-34" "build-tools;34.0.0"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> $GITHUB_ENV
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$(ls -d ${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/* 2>/dev/null | sort -V | tail -n 1)}"
+          echo "NDK_HOME=$NDK_DIR" >> $GITHUB_ENV
+          echo "Detected NDK_HOME=$NDK_DIR"
       - run: npm ci
-      - run: npx tauri android init
+      - run: npx tauri android init --ci
       - run: npx tauri android build --apk --target aarch64
-      - name: Collect APK
+      - name: Sign & collect installable APK
         run: |
           mkdir -p dist-android
-          find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec cp {} dist-android/B站管理助手-Android.apk \;
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found APK: $RAW_APK"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          keytool -genkeypair -v -keystore release.keystore -storepass bilimanager -keypass bilimanager -alias bilimanager -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=BiliManager, O=OpenSource, C=CN"
+          "$BUILD_TOOLS/zipalign" -f 4 "$RAW_APK" dist-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:bilimanager --key-pass pass:bilimanager --ks-key-alias bilimanager --out dist-android/B站管理助手-Android-arm64.apk dist-android/aligned.apk
+          rm -f dist-android/aligned.apk release.keystore
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk

@@ -92,6 +92,7 @@ input, select, textarea {
   width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--surface-soft); color: var(--ink); font: inherit; font-size: 13px;
 }
+option { background: var(--surface); color: var(--ink); }
 textarea { resize: vertical; }
 
 .action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }

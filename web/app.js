@@ -59,6 +59,13 @@
     await BiliBridge.storageSet(KEYS.logs, state.logs).catch(() => {});
   }
 
+  function normalizeImgUrl(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (raw.startsWith("//")) return `https:${raw}`;
+    return raw.replace(/^http:\/\//i, "https://");
+  }
+
   function escapeHtml(text) {
     return String(text || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
@@ -130,9 +137,13 @@
         state.session = status.session;
         $("accountName").textContent = status.session.name || `UID ${status.session.mid}`;
         $("accountUid").textContent = `UID ${status.session.mid}${status.needsRefresh ? " · 建议重新扫码刷新凭据" : ""}`;
-        if (status.session.face) {
-          $("accountAvatar").src = status.session.face;
-          $("accountAvatar").classList.remove("is-hidden");
+        const faceUrl = normalizeImgUrl(status.session.face);
+        if (faceUrl) {
+          const img = $("accountAvatar");
+          img.referrerPolicy = "no-referrer";
+          img.onerror = () => img.classList.add("is-hidden");
+          img.src = faceUrl;
+          img.classList.remove("is-hidden");
         }
         $("openLoginBtn").textContent = "切换账号";
         $("logoutBtn").classList.remove("is-hidden");
@@ -260,16 +271,20 @@
       return;
     }
     list.className = "item-list";
-    list.innerHTML = state.candidates.slice(0, 200).map((item) => `
+    list.innerHTML = state.candidates.slice(0, 200).map((item) => {
+      const faceUrl = normalizeImgUrl(item.face);
+      return `
       <label class="row-item">
         <input type="checkbox" data-mid="${escapeHtml(item.mid)}" ${state.selected.has(item.mid) ? "checked" : ""}>
+        ${faceUrl ? `<img class="avatar" src="${escapeHtml(faceUrl)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.style.display='none'">` : ""}
         <div class="row-main">
           <div class="row-title">${escapeHtml(item.name)} <span class="muted">UID ${escapeHtml(item.mid)}</span></div>
           <div class="row-sub">${escapeHtml(item.sign || "暂无签名")}</div>
         </div>
         <div class="row-meta"><span class="pill">${escapeHtml(item.reason || "")}</span></div>
       </label>
-    `).join("") + (state.candidates.length > 200 ? `<div class="muted" style="text-align:center;padding:8px;">仅展示前 200 项，共 ${state.candidates.length} 项</div>` : "");
+    `;
+    }).join("") + (state.candidates.length > 200 ? `<div class="muted" style="text-align:center;padding:8px;">仅展示前 200 项，共 ${state.candidates.length} 项</div>` : "");
   }
 
   async function runCleanupScan() {

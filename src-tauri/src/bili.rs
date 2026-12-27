@@ -927,3 +927,45 @@ fn normalize_relation(item: &Value) -> Value {
         "officialDesc": item["official_verify"]["desc"].as_str().unwrap_or("")
     })
 }
+
+#[cfg(test)]
+mod live_smoke_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn verify_readonly_bili_apis_and_avatar() {
+        let path = std::env::var("BILI_TEST_AUTH_PATH").expect("BILI_TEST_AUTH_PATH not set");
+        let text = std::fs::read_to_string(&path).expect("read auth.json");
+        let creds: AuthCredentials = serde_json::from_str(&text).expect("parse auth.json");
+        let client = BiliClient::new(creds);
+
+        let session = client.get_session().await.expect("get_session failed");
+        let face = session["face"].as_str().unwrap_or("").replace("http://", "https://");
+        assert!(!face.is_empty(), "face URL should not be empty");
+
+        // Verify avatar loads with HTTP 200 when no Referer is sent (matching referrerpolicy="no-referrer")
+        let img_resp = reqwest::Client::new()
+            .get(&face)
+            .send()
+            .await
+            .expect("avatar request failed");
+        assert!(img_resp.status().is_success(), "avatar HTTP status: {}", img_resp.status());
+
+        let following = client.dispatch("getRelationsPage", &json!({"kind": "following", "page": 1, "pageSize": 5})).await.expect("following failed");
+        assert!(following["list"].is_array());
+
+        let fans = client.dispatch("getRelationsPage", &json!({"kind": "fans", "page": 1, "pageSize": 5})).await.expect("fans failed");
+        assert!(fans["list"].is_array());
+
+        let tags = client.dispatch("getFollowTags", &json!({})).await.expect("follow tags failed");
+        assert!(tags.is_array());
+
+        let folders = client.dispatch("getFavoriteFolders", &json!({})).await.expect("fav folders failed");
+        assert!(folders.is_array());
+        if let Some(first_id) = folders.as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_i64()) {
+            let res = client.dispatch("getFavoriteResources", &json!({"mediaId": first_id, "page": 1, "pageSize": 5})).await.expect("fav resources failed");
+            assert!(res["list"].is_array());
+        }
+    }
+}
