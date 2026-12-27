@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站账号管理工具",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "安全扫描、筛选并批量整理 B站关注、粉丝与收藏夹。",
   "permissions": [
     "storage",
@@ -15,7 +15,14 @@
     "https://www.bilibili.com/*",
     "https://space.bilibili.com/*",
     "https://api.openai.com/*",
-    "https://api.deepseek.com/*"
+    "https://api.deepseek.com/*",
+    "https://open.bigmodel.cn/*",
+    "https://api.moonshot.cn/*",
+    "https://dashscope.aliyuncs.com/*",
+    "http://localhost:11434/*",
+    "http://127.0.0.1:11434/*",
+    "https://*/*",
+    "http://*/*"
   ],
   "background": {
     "service_worker": "background.js"

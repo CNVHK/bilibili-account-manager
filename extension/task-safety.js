@@ -11,6 +11,7 @@
     conservative: Object.freeze({ label: "稳健", baseDelay: 3200, jitter: 0.35, restEvery: 12, restDuration: 20000 }),
     balanced: Object.freeze({ label: "均衡", baseDelay: 2000, jitter: 0.25, restEvery: 20, restDuration: 12000 })
   });
+  const LOOKUP_PROFILE = Object.freeze({ baseDelay: 450, jitter: 0.4, restEvery: 100, restDuration: 12000 });
 
   function normalizeSettings(value) {
     const source = value && typeof value === "object" ? value : {};
@@ -32,6 +33,13 @@
     return [-352, -412, 412, 429].includes(code) || /风控|频繁|频率|请求过快|稍后再试|访问被拒绝/i.test(String(error?.message || error || ""));
   }
 
+  function riskPauseMessage(error) {
+    if (!isRiskError(error)) return String(error?.message || error || "扫描请求失败");
+    if (error?.operation === "relation-stat") return "B站限制了连续资料读取，扫描已在安全检查点暂停";
+    if (error?.operation === "relations-page") return "B站限制了关系列表读取，扫描已在安全检查点暂停";
+    return "B站限制了连续请求，任务已在安全检查点暂停";
+  }
+
   function nextDelay(settings, completedCount, randomValue = Math.random()) {
     const normalized = normalizeSettings(settings);
     const profile = PROFILES[normalized.profile];
@@ -39,6 +47,23 @@
     const jittered = Math.round(profile.baseDelay * (1 - profile.jitter + random * profile.jitter * 2));
     const rest = completedCount > 0 && completedCount % profile.restEvery === 0 ? profile.restDuration : 0;
     return { delay: jittered + rest, requestDelay: jittered, rest, profile: normalized.profile };
+  }
+
+  function nextLookupDelay(completedCount, randomValue = Math.random(), weight = 1) {
+    const random = Math.min(1, Math.max(0, Number(randomValue) || 0));
+    const safeWeight = Math.max(1, Math.min(3, Number(weight) || 1));
+    const jittered = Math.round(LOOKUP_PROFILE.baseDelay * safeWeight * (1 - LOOKUP_PROFILE.jitter + random * LOOKUP_PROFILE.jitter * 2));
+    const rest = completedCount > 0 && completedCount % LOOKUP_PROFILE.restEvery === 0 ? LOOKUP_PROFILE.restDuration : 0;
+    return { delay: jittered + rest, requestDelay: jittered, rest, weight: safeWeight };
+  }
+
+  function pruneCache(cache, ttlMilliseconds, now = Date.now(), limit = 10000) {
+    const ttl = Math.max(0, Number(ttlMilliseconds) || 0);
+    const entries = Object.entries(cache && typeof cache === "object" ? cache : {})
+      .filter(([, value]) => value && typeof value === "object" && now - Number(value.fetchedAt || 0) <= ttl)
+      .sort((a, b) => Number(b[1].fetchedAt || 0) - Number(a[1].fetchedAt || 0))
+      .slice(0, Math.max(1, Number(limit) || 10000));
+    return Object.fromEntries(entries);
   }
 
   function createCooldown(settings, reason, now = Date.now()) {
@@ -66,7 +91,7 @@
     for (const item of Array.isArray(items) ? items : []) {
       result.total += 1;
       const status = String(item?.[statusField] || "").toLowerCase();
-      if (/verified|completed|已验证生效|完成/.test(status)) result.completed += 1;
+      if (/verified|completed|deleted|rolledback|已验证生效|完成|已删除|已回退/.test(status)) result.completed += 1;
       else if (/failed|失败|未生效/.test(status)) result.failed += 1;
       else result.pending += 1;
     }
@@ -77,5 +102,5 @@
     return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(milliseconds) || 0)));
   }
 
-  return { STORAGE_KEY, DEFAULTS, PROFILES, normalizeSettings, errorCode, isRiskError, nextDelay, createCooldown, remainingCooldown, formatDuration, taskSummary, sleep };
+  return { STORAGE_KEY, DEFAULTS, PROFILES, LOOKUP_PROFILE, normalizeSettings, errorCode, isRiskError, riskPauseMessage, nextDelay, nextLookupDelay, pruneCache, createCooldown, remainingCooldown, formatDuration, taskSummary, sleep };
 });

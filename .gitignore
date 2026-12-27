@@ -2,6 +2,7 @@
 .playwright-cli/
 output/
 extension/_metadata/
+timeline-check*/
 
 # Release binaries and signing material
 releases/*.zip

@@ -1,7 +1,20 @@
 (() => {
   const AI_ORIGINS = {
     openai: "https://api.openai.com/*",
-    deepseek: "https://api.deepseek.com/*"
+    deepseek: "https://api.deepseek.com/*",
+    zhipu: "https://open.bigmodel.cn/*",
+    moonshot: "https://api.moonshot.cn/*",
+    qwen: "https://dashscope.aliyuncs.com/*"
+  };
+  const OLLAMA_ORIGINS = ["http://localhost:11434/*", "http://127.0.0.1:11434/*"];
+  const DEFAULT_MODELS = {
+    openai: "gpt-4.1-mini",
+    deepseek: "deepseek-chat",
+    zhipu: "glm-4-flash",
+    moonshot: "moonshot-v1-8k",
+    qwen: "qwen-plus",
+    ollama: "qwen2.5:7b",
+    custom: ""
   };
   const FAVORITE_KEYS = {
     ai: "favorites.ai.v1",
@@ -29,8 +42,6 @@
     baselineKey: "",
     diff: null,
     sessionMid: "",
-    aiAllowedIds: null,
-    licenseAccessConsumed: false,
     scanTask: null,
     scanPauseRequested: false,
     invalidCleanup: [],
@@ -39,7 +50,7 @@
   };
 
   const el = Object.fromEntries([
-    "favoriteProviderSelect", "favoriteModelInput",
+    "favoriteProviderSelect", "favoriteModelInput", "favoriteCustomUrlInput",
     "favoriteActivity", "favoriteActivityTitle", "favoriteActivityDetail", "favoriteActivityCount", "favoriteActivityFill",
     "favoriteApiKeyInput", "favoriteRememberKeyInput", "favoriteSaveSettingsBtn", "favoriteSourceSelect",
     "favoriteTagsInput", "favoriteScanBtn", "favoriteScanPauseBtn", "favoriteScanRestartBtn", "favoriteScanProgress", "favoriteScanStatus", "favoriteScanPercent", "favoriteScanFill", "favoriteScanCurrent", "favoriteIncrementalModeSelect", "favoriteChangedPolicySelect", "favoriteIncrementalSummary", "favoriteInstructionInput", "favoriteGenerateBtn", "favoriteSetup",
@@ -213,7 +224,7 @@
   }
 
   function shouldAnalyzeVideo(video) {
-    if (video.invalid || video.incrementalExcluded) return false;
+    if (video.invalid) return false;
     if (!incrementalEnabled() || !favoriteState.baseline) return true;
     if (video.incrementalStatus === "added") return true;
     return video.incrementalStatus === "changed" && el.favoriteChangedPolicySelect.value === "reanalyze";
@@ -282,23 +293,6 @@
       : `首次基线 · 待分析 ${added} · 失效 ${invalid}`;
   }
 
-  async function prepareLicenseAccess(eligibleVideos = analysisVideos()) {
-    const ids = eligibleVideos.map((video) => String(video.aid));
-    if (!ids.length) return { allowed: true, mode: "invalid-only", itemIds: [], limit: 0 };
-    const access = await BiliLicense.authorize("favorites", ids);
-    if (!access.allowed) {
-      BiliLicense.showUpgrade("favorites", access.reason);
-      return null;
-    }
-    if (access.mode === "trial" && eligibleVideos.length > access.limit) {
-      const allowed = new Set(access.itemIds.map(String));
-      favoriteState.aiAllowedIds = allowed;
-      for (const video of eligibleVideos) video.incrementalExcluded = !allowed.has(String(video.aid));
-      showToast(`内测试用将分析前 ${access.limit} 个有效视频；失效视频不计额度`);
-    }
-    return access;
-  }
-
   function matchExistingFolder(category) {
     const folders = favoriteState.folders.filter((folder) => Number(folder.id) > 0);
     const rawId = Number(category?.existingFolderId || category?.targetFolderId || 0);
@@ -330,12 +324,15 @@
   }
 
   function normalizeSchemes(payload) {
-    const raw = Array.isArray(payload?.schemes) ? payload.schemes : [];
-    const schemes = raw.slice(0, 3).map((scheme, index) => ({
-      name: String(scheme?.name || `整理方案 ${index + 1}`).slice(0, 20),
-      description: String(scheme?.description || "").slice(0, 120),
-      categories: (Array.isArray(scheme?.categories) ? scheme.categories : []).map(normalizeCategory).slice(0, 30)
-    })).filter((scheme) => scheme.categories.length > 1);
+    const raw = BiliAiSchema.extractSchemes(payload);
+    const schemes = raw.slice(0, 3).map((scheme, index) => {
+      const normalized = BiliAiSchema.normalizeSchemeSource(scheme, index);
+      return {
+        name: String(normalized.name || `整理方案 ${index + 1}`).slice(0, 20),
+        description: String(normalized.description || "").slice(0, 120),
+        categories: normalized.categories.map(normalizeCategory).slice(0, 30)
+      };
+    }).filter((scheme) => scheme.categories.length >= 1);
     if (!schemes.length) throw new Error("AI 没有生成可用的分类方案");
     for (const scheme of schemes) {
       if (invalidVideos().length && !scheme.categories.some((category) => category.name === INVALID_CATEGORY)) {
@@ -355,21 +352,52 @@
       provider: saved.provider || "openai",
       model: saved.model || "gpt-4.1-mini",
       apiKey: sessionKey || saved.apiKey || "",
-      remember: Boolean(saved.apiKey)
+      remember: Boolean(saved.apiKey),
+      customBaseUrl: saved.customBaseUrl || ""
     };
+  }
+
+  function updateProviderFields() {
+    el.favoriteCustomUrlInput.closest("label").classList.toggle("is-hidden", el.favoriteProviderSelect.value !== "custom");
   }
 
   async function saveAiSettings() {
     const provider = el.favoriteProviderSelect.value;
     const model = el.favoriteModelInput.value.trim();
     const apiKey = el.favoriteApiKeyInput.value.trim();
-    if (!model || !apiKey) {
-      showToast("请填写模型和访问密钥", true);
+    const customBaseUrl = el.favoriteCustomUrlInput.value.trim();
+    const keyOptional = provider === "ollama" || provider === "custom";
+    if (!model) {
+      showToast("请填写模型名称", true);
       return false;
     }
-    const origin = AI_ORIGINS[provider];
-    if (!await chrome.permissions.contains({ origins: [origin] })) {
-      const granted = await chrome.permissions.request({ origins: [origin] });
+    if (!apiKey && !keyOptional) {
+      showToast("请填写访问密钥", true);
+      return false;
+    }
+    let origins;
+    if (provider === "custom") {
+      if (!customBaseUrl) {
+        showToast("请填写自定义接口地址", true);
+        return false;
+      }
+      let parsed;
+      try {
+        parsed = new URL(customBaseUrl);
+      } catch (_error) {
+        showToast("接口地址格式不正确", true);
+        return false;
+      }
+      if (!["http:", "https:"].includes(parsed.protocol)) {
+        showToast("接口地址必须以 http:// 或 https:// 开头", true);
+        return false;
+      }
+      origins = [`${parsed.protocol}//${parsed.host}/*`];
+    } else {
+      origins = provider === "ollama" ? OLLAMA_ORIGINS : [AI_ORIGINS[provider]];
+    }
+    if (!await chrome.permissions.contains({ origins })) {
+      const granted = await chrome.permissions.request({ origins });
       if (!granted) {
         showToast("需要允许访问所选 AI 服务", true);
         return false;
@@ -379,6 +407,7 @@
     await writeStorage(FAVORITE_KEYS.ai, {
       provider,
       model,
+      customBaseUrl: provider === "custom" ? customBaseUrl : "",
       apiKey: el.favoriteRememberKeyInput.checked ? apiKey : ""
     });
     showToast("AI 设置已保存");
@@ -395,6 +424,7 @@
       provider: settings.provider,
       model: settings.model,
       apiKey: settings.apiKey,
+      baseUrl: settings.customBaseUrl,
       messages
     });
   }
@@ -456,8 +486,6 @@
     favoriteState.schemes = [];
     favoriteState.plan = [];
     favoriteState.classifiedInstruction = null;
-    favoriteState.aiAllowedIds = null;
-    favoriteState.licenseAccessConsumed = false;
     favoriteState.baseline = null;
     favoriteState.diff = null;
   }
@@ -621,8 +649,6 @@
   async function generateSchemes() {
     if (!favoriteState.videos.length) return;
     const reusableScheme = incrementalEnabled() && favoriteState.baseline?.scheme;
-    const licenseAccess = reusableScheme ? { allowed: true, mode: "reuse", itemIds: [] } : await prepareLicenseAccess(classifiableVideos());
-    if (!licenseAccess) return;
     setFavoriteBusy(true);
     setStep("scheme");
     updateFavoriteActivity({ title: "正在理解收藏内容", detail: `结合 ${favoriteState.folders.length} 个现有收藏夹生成整理结构` });
@@ -691,8 +717,6 @@
         { role: "user", content: `用户要求：${instruction}\n已有收藏夹目录：${JSON.stringify(existingFolders)}\n视频总数：${compact.length}\n分批观察：${JSON.stringify(partials)}` }
       ]);
       favoriteState.schemes = normalizeSchemes(result);
-      if (licenseAccess.mode !== "invalid-only") await BiliLicense.consumeTrial("favorites", licenseAccess);
-      favoriteState.licenseAccessConsumed = true;
       favoriteState.schemeIndex = 0;
       favoriteState.assignments.clear();
       favoriteState.selected.clear();
@@ -816,8 +840,6 @@
     const scheme = favoriteState.schemes[favoriteState.schemeIndex];
     if (!scheme) return;
     const initialTargets = analysisVideos();
-    const licenseAccess = favoriteState.licenseAccessConsumed || !initialTargets.length ? null : await prepareLicenseAccess(initialTargets);
-    if (!favoriteState.licenseAccessConsumed && initialTargets.length && !licenseAccess) return;
     setFavoriteBusy(true);
     favoriteState.selected.clear();
     updateFavoriteActivity({ title: "AI 正在逐项分类", detail: `准备分析 ${initialTargets.length} 个视频`, current: 0, total: Math.max(initialTargets.length, 1) });
@@ -849,10 +871,9 @@
         if (video.invalid) {
           favoriteState.assignments.set(video.aid, { category: INVALID_CATEGORY, confidence: 1, reason: video.invalidReason || "B站接口标记为已失效" });
         } else if (!favoriteState.assignments.has(video.aid)) {
-          favoriteState.assignments.set(video.aid, { category: PENDING_CATEGORY, confidence: 0, reason: video.incrementalExcluded ? "超出当前试用额度，未发送给 AI" : "AI 未返回结果" });
+          favoriteState.assignments.set(video.aid, { category: PENDING_CATEGORY, confidence: 0, reason: "AI 未返回结果" });
         }
       }
-      if (licenseAccess && eligibleVideos.length) await BiliLicense.consumeTrial("favorites", licenseAccess);
       favoriteState.selected.clear();
       favoriteState.classifiedInstruction = el.favoriteInstructionInput.value.trim();
       favoriteState.categoryFilter = "all";
@@ -1155,6 +1176,18 @@
     }
   }
 
+  function syncVideoMemberships(aid, membershipIds, fallbackFolders = []) {
+    const video = favoriteState.videos.find((entry) => Number(entry.aid) === Number(aid));
+    if (!video) return;
+    const ids = [...new Set((Array.isArray(membershipIds) ? membershipIds : []).map(Number).filter((id) => Number.isFinite(id) && id > 0))];
+    const folderMap = new Map([
+      ...favoriteState.folders.map((folder) => [Number(folder.id), folder.title]),
+      ...(Array.isArray(fallbackFolders) ? fallbackFolders : []).map((folder) => [Number(folder.id), folder.title])
+    ]);
+    video.originalFolderIds = ids;
+    video.originalFolderTitles = ids.map((id) => folderMap.get(id) || `收藏夹 ${id}`);
+  }
+
   function snapshotId() {
     const now = new Date();
     const date = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
@@ -1183,7 +1216,7 @@
       status: "running",
       originalFolders: favoriteState.folders.map((folder) => ({ ...folder })),
       operations: favoriteState.plan.map(snapshotOperation),
-      invalidCleanup: favoriteState.invalidCleanup.map((item) => ({ ...item, originalFolderIds: [...item.originalFolderIds] })),
+      invalidCleanup: BiliIncremental.cloneInvalidCleanup(favoriteState.invalidCleanup),
       operationMode: el.favoriteOperationModeSelect.value === "copy" ? "copy" : "move",
       incremental: favoriteState.diff?.counts || null,
       createdFolderIds: []
@@ -1207,6 +1240,11 @@
     const stored = snapshots.slice(0, 100);
     await writeStorage(FAVORITE_KEYS.snapshots, stored);
     if (refreshHistory) renderRollbackHistory(stored);
+  }
+
+  function syncInvalidCleanupSnapshot(snapshot = favoriteState.snapshot) {
+    if (!snapshot) return;
+    snapshot.invalidCleanup = BiliIncremental.cloneInvalidCleanup(favoriteState.invalidCleanup);
   }
 
   function updateExecutionStats(updateText = true) {
@@ -1282,7 +1320,8 @@
       ? `执行前检查\n· 待处理：${favoriteState.plan.length} 项\n· 执行节奏：${profile.label}模式\n· 回退记录：本机逐项保存\n\n将复制视频到目标收藏夹，并保留原收藏夹。是否继续？`
       : `执行前检查\n· 待处理：${favoriteState.plan.length} 项\n· 执行节奏：${profile.label}模式\n· 回退记录：本机逐项保存\n\n工具会先复制并确认成功，再移除原位置。是否继续？`;
     if (!confirm(confirmation)) return;
-    const deleteInvalid = favoriteState.invalidCleanup.length > 0 && confirm(`发现 ${favoriteState.invalidCleanup.length} 个已失效视频。\n\n是否从当前收藏夹中删除这些失效记录？取消则保留，不影响其他整理操作。`);
+    const pendingInvalid = favoriteState.invalidCleanup.filter((item) => item.status !== "deleted");
+    const deleteInvalid = pendingInvalid.length > 0 && confirm(`发现 ${pendingInvalid.length} 个尚未处理的已失效视频。\n\n是否从当前收藏夹中删除这些失效记录？取消则保留，不影响其他整理操作。`);
     if (!favoriteState.plan.length && !deleteInvalid) {
       showToast("已保留失效视频，未执行其他变更");
       return;
@@ -1348,43 +1387,59 @@
       }
       if (!favoriteState.pauseRequested && deleteInvalid) {
         setExecutionPhase(el.favoriteExecCleanup);
+        let invalidProcessed = favoriteState.invalidCleanup.filter((item) => item.status === "deleted").length;
         for (const item of favoriteState.invalidCleanup) {
           if (item.status === "deleted") continue;
+          if (favoriteState.pauseRequested) break;
+          el.favoriteExecutionText.textContent = `正在删除失效记录 ${invalidProcessed + 1}/${favoriteState.invalidCleanup.length} · ${item.title}`;
           try {
             const result = await sendToBili("modifyFavoriteResource", { aid: item.aid, addMediaIds: [], delMediaIds: item.originalFolderIds });
             if (!result.ok) throw new Error(result.message || "删除失效记录后回查未生效");
             item.status = "deleted";
+            item.error = "";
+            invalidProcessed += 1;
             await addLog("收藏整理", `已删除失效视频记录：${item.title}`);
           } catch (error) {
             item.status = "failed";
             item.error = error.message;
             await addLog("收藏整理", `失效视频删除失败：${item.title} · ${error.message}`, { aid: item.aid }, "error");
+            if ([408].includes(Number(error.code)) || /超时|网络/.test(error.message) || BiliTaskSafety.isRiskError(error)) {
+              favoriteState.pauseRequested = true;
+              if (BiliTaskSafety.isRiskError(error)) await pauseForRisk(error);
+              showToast(BiliTaskSafety.isRiskError(error) ? "删除失效视频时触发风控，任务已自动暂停" : "删除失效视频时网络异常，任务已自动暂停", true);
+            }
           }
+          syncInvalidCleanupSnapshot(snapshot);
           await persistSnapshot();
+          if (!favoriteState.pauseRequested) await waitForSafePace(invalidProcessed);
         }
         favoriteState.videos = favoriteState.videos.filter((video) => !video.invalid || !favoriteState.invalidCleanup.some((item) => item.aid === video.aid && item.status === "deleted"));
         for (const item of favoriteState.invalidCleanup.filter((entry) => entry.status === "deleted")) favoriteState.assignments.delete(item.aid);
       }
-      snapshot.status = favoriteState.pauseRequested ? "paused" : "complete";
-      await persistSnapshot(true);
       const verifiedTotal = snapshot.operations.filter((item) => item.status === "verified").length;
       const failedTotal = snapshot.operations.filter((item) => item.status === "failed").length
         + favoriteState.invalidCleanup.filter((item) => item.status === "failed").length;
+      const needsRetry = favoriteState.pauseRequested || failedTotal > 0;
+      snapshot.status = needsRetry ? "paused" : "complete";
+      syncInvalidCleanupSnapshot(snapshot);
+      await persistSnapshot(true);
       if (!favoriteState.pauseRequested && !failedTotal) {
         applyVerifiedPlanToBaselineState();
         await saveFavoriteBaseline();
       }
-      if (favoriteState.pauseRequested) {
+      if (needsRetry) {
         setExecutionPhase(el.favoriteExecCopy);
-        el.favoriteExecutionText.textContent = `任务已暂停 · 已确认 ${verifiedTotal} 项`;
+        el.favoriteExecutionText.textContent = favoriteState.pauseRequested
+          ? `任务已暂停 · 已确认 ${verifiedTotal} 项`
+          : `整理完成但有 ${failedTotal} 项失败，可重试失败项目`;
       } else {
         completeExecutionPhases();
-        el.favoriteExecutionText.textContent = failedTotal ? `整理完成 · ${verifiedTotal} 项成功，${failedTotal} 项失败` : `整理完成 · ${verifiedTotal} 项均已确认生效`;
+        el.favoriteExecutionText.textContent = `整理完成 · ${verifiedTotal} 项均已确认生效`;
       }
       el.favoriteRollbackBtn.disabled = !snapshot.operations.some((item) => item.status === "verified");
-      el.favoriteExecuteBtn.disabled = !favoriteState.pauseRequested;
-      el.favoriteExecuteBtn.textContent = favoriteState.pauseRequested ? "继续执行剩余项目" : "执行完成";
-      showToast(favoriteState.pauseRequested ? "任务已暂停，可稍后继续" : failedTotal ? `整理完成，${failedTotal} 项需要重试` : "收藏整理完成，所有项目均已确认生效");
+      el.favoriteExecuteBtn.disabled = !needsRetry;
+      el.favoriteExecuteBtn.textContent = favoriteState.pauseRequested ? "继续执行剩余项目" : failedTotal ? "重试失败项目" : "执行完成";
+      showToast(favoriteState.pauseRequested ? "任务已暂停，可稍后继续" : failedTotal ? `整理完成，${failedTotal} 项可重试` : "收藏整理完成，所有项目均已确认生效", failedTotal > 0);
     } catch (error) {
       if (favoriteState.snapshot) {
         favoriteState.snapshot.status = preparationComplete ? "paused" : "prepareFailed";
@@ -1443,10 +1498,13 @@
         updateRollbackProgress({ status: "正在逐项恢复收藏夹归属", current: `当前：${currentTitle}`, processed: restored, total: verified.length, success: restored, failed });
         const addedOnly = item.originalFolderIds.includes(item.destinationId) ? [] : [item.destinationId];
         const addBack = item.operationMode === "copy" ? [] : item.originalFolderIds;
+        let restoredMemberships = [...item.originalFolderIds];
         if (addBack.length || addedOnly.length) {
           const result = await sendToBili("modifyFavoriteResource", { aid: item.aid, addMediaIds: addBack, delMediaIds: addedOnly });
           if (!result.ok) throw new Error(`${item.title} 回退后回查未生效`);
+          if (Array.isArray(result.memberships)) restoredMemberships = result.memberships;
         }
+        syncVideoMemberships(item.aid, restoredMemberships, snapshot.originalFolders);
         item.status = "rolledBack";
         const planItem = favoriteState.plan.find((entry) => entry.aid === item.aid);
         if (planItem) planItem.status = "rolledBack";
@@ -1469,6 +1527,7 @@
       snapshot.status = "rollbackFailed";
       snapshot.rollbackError = friendlyError(error);
       await persistSnapshot(true).catch(() => {});
+      if (restored > 0) await invalidateFavoriteBaseline().catch(() => {});
       if (BiliTaskSafety.isRiskError(error)) await pauseForRisk(error);
       el.favoriteExecutionText.textContent = `回退暂停：${friendlyError(error)}`;
       updateRollbackProgress({ status: "回退已暂停", current: `停在：${currentTitle}`, processed: restored + failed, total: verified.length, success: restored, failed, progressState: "paused" });
@@ -1492,8 +1551,10 @@
     const settings = await readAiSettings();
     el.favoriteProviderSelect.value = settings.provider;
     el.favoriteModelInput.value = settings.model;
+    el.favoriteCustomUrlInput.value = settings.customBaseUrl;
     el.favoriteApiKeyInput.value = settings.apiKey;
     el.favoriteRememberKeyInput.checked = settings.remember;
+    updateProviderFields();
     window.dispatchEvent(new CustomEvent("settings:open"));
   }
 
@@ -1507,6 +1568,7 @@
     if (!latest) return;
     favoriteState.snapshot = latest;
     favoriteState.plan = latest.operations.map((item) => ({ ...item }));
+    favoriteState.invalidCleanup = BiliIncremental.recoverInvalidCleanup(latest);
     el.favoriteSnapshotId.textContent = "已建立，可随时回退";
     el.favoriteSnapshotTime.textContent = `创建于 ${formatTime(latest.createdAt)}`;
     el.favoriteRollbackBtn.disabled = !latest.operations.some((operation) => operation.status === "verified");
@@ -1601,7 +1663,8 @@
 
   function bindFavoriteEvents() {
     el.favoriteProviderSelect.addEventListener("change", () => {
-      el.favoriteModelInput.value = el.favoriteProviderSelect.value === "deepseek" ? "deepseek-chat" : "gpt-4.1-mini";
+      el.favoriteModelInput.value = DEFAULT_MODELS[el.favoriteProviderSelect.value] ?? "";
+      updateProviderFields();
     });
     el.favoriteSaveSettingsBtn.addEventListener("click", async (event) => { event.preventDefault(); await saveAiSettings(); });
     el.favoriteScanBtn.addEventListener("click", () => scanFavorites());

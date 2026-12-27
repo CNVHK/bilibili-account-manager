@@ -111,5 +111,19 @@
     return recovered;
   }
 
-  return { VERSION, TAG_REFRESH_MS, metadata, fingerprintVideo, baselineKey, compare, shouldRefreshTags, reuseTags, createBaseline, recoverScanTask };
+  function cloneInvalidCleanup(items) {
+    return (Array.isArray(items) ? items : []).map((item) => ({
+      aid: Number(item?.aid || 0),
+      title: String(item?.title || "已失效视频"),
+      originalFolderIds: sortedNumbers(item?.originalFolderIds),
+      status: String(item?.status || "waiting"),
+      error: String(item?.error || "")
+    })).filter((item) => item.aid > 0);
+  }
+
+  function recoverInvalidCleanup(snapshot) {
+    return cloneInvalidCleanup(snapshot?.invalidCleanup);
+  }
+
+  return { VERSION, TAG_REFRESH_MS, metadata, fingerprintVideo, baselineKey, compare, shouldRefreshTags, reuseTags, createBaseline, recoverScanTask, cloneInvalidCleanup, recoverInvalidCleanup };
 });

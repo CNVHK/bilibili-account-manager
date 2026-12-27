@@ -37,3 +37,11 @@ test("页面刷新后运行中的收藏扫描恢复为暂停并保留游标", ()
   assert.equal(task.videos.length, 1);
   assert.equal(task.updatedAt, 5000);
 });
+
+test("失效视频删除进度可从快照恢复且不会共享数组引用", () => {
+  const source = [{ aid: 9, title: "已失效视频", originalFolderIds: [3, 1, 3], status: "deleted", error: "" }];
+  const recovered = incremental.recoverInvalidCleanup({ invalidCleanup: source });
+  assert.deepEqual(recovered, [{ aid: 9, title: "已失效视频", originalFolderIds: [1, 3], status: "deleted", error: "" }]);
+  recovered[0].originalFolderIds.push(5);
+  assert.deepEqual(source[0].originalFolderIds, [3, 1, 3]);
+});

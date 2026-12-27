@@ -217,7 +217,8 @@
     return {
       provider: saved.provider || "openai",
       model: saved.model || "gpt-4.1-mini",
-      apiKey: sessionStorage.getItem("favorites.ai.key") || saved.apiKey || ""
+      apiKey: sessionStorage.getItem("favorites.ai.key") || saved.apiKey || "",
+      baseUrl: saved.customBaseUrl || ""
     };
   }
 
@@ -227,7 +228,7 @@
       window.dispatchEvent(new CustomEvent("settings:open"));
       throw new Error("请先配置 AI 服务");
     }
-    return sendToBili("requestAi", { provider: settings.provider, model: settings.model, apiKey: settings.apiKey, messages });
+    return sendToBili("requestAi", { provider: settings.provider, model: settings.model, apiKey: settings.apiKey, baseUrl: settings.baseUrl, messages });
   }
 
   function compactAccount(account) {
@@ -238,22 +239,6 @@
       official: account.officialDesc || "",
       currentGroups: accountGroupIds(account).map(groupName)
     };
-  }
-
-  async function prepareLicenseAccess() {
-    const ids = state.accounts.map((account) => String(account.mid));
-    const access = await BiliLicense.authorize("following", ids);
-    if (!access.allowed) {
-      BiliLicense.showUpgrade("following", access.reason);
-      return null;
-    }
-    if (access.mode === "trial" && state.accounts.length > access.limit) {
-      const allowed = new Set(access.itemIds.map(String));
-      state.accounts = state.accounts.filter((account) => allowed.has(String(account.mid))).slice(0, access.limit);
-      setMetric(el.followAccountCount, state.accounts.length, "个账号");
-      showToast(`内测试用将整理当前范围的前 ${access.limit} 项`);
-    }
-    return access;
   }
 
   function matchExistingGroup(category) {
@@ -274,22 +259,25 @@
   }
 
   function normalizeSchemes(payload) {
-    const raw = Array.isArray(payload?.schemes) ? payload.schemes : [];
-    const schemes = raw.slice(0, 3).map((scheme, schemeIndex) => ({
-      name: String(scheme?.name || `方案 ${schemeIndex + 1}`).trim().slice(0, 20),
-      description: String(scheme?.description || "").trim().slice(0, 120),
-      categories: (Array.isArray(scheme?.categories) ? scheme.categories : []).slice(0, 24).map((category, index) => {
-        const name = String(category?.name || `分组 ${index + 1}`).trim().slice(0, 16);
-        const match = name === "待确认" ? null : matchExistingGroup(category);
-        return {
-          name,
-          description: String(category?.description || "").trim().slice(0, 100),
-          targetGroupId: match ? Number(match.group.id) : null,
-          matchConfidence: match?.confidence || 0,
-          matchReason: match?.reason || "未确认对应的现有分组"
-        };
-      })
-    })).filter((scheme) => scheme.categories.length >= 2);
+    const raw = BiliAiSchema.extractSchemes(payload);
+    const schemes = raw.slice(0, 3).map((scheme, schemeIndex) => {
+      const normalized = BiliAiSchema.normalizeSchemeSource(scheme, schemeIndex);
+      return {
+        name: String(normalized.name || `方案 ${schemeIndex + 1}`).trim().slice(0, 20),
+        description: String(normalized.description || "").trim().slice(0, 120),
+        categories: normalized.categories.slice(0, 24).map((category, index) => {
+          const name = String(category?.name || `分组 ${index + 1}`).trim().slice(0, 16);
+          const match = name === "待确认" ? null : matchExistingGroup(category);
+          return {
+            name,
+            description: String(category?.description || "").trim().slice(0, 100),
+            targetGroupId: match ? Number(match.group.id) : null,
+            matchConfidence: match?.confidence || 0,
+            matchReason: match?.reason || "未确认对应的现有分组"
+          };
+        })
+      };
+    }).filter((scheme) => scheme.categories.length >= 1);
     if (!schemes.length) throw new Error("AI 没有生成可用的关注分组方案");
     for (const scheme of schemes) {
       if (!scheme.categories.some((category) => category.name === "待确认")) {
@@ -301,8 +289,6 @@
 
   async function generateSchemes() {
     if (!state.accounts.length) return;
-    const licenseAccess = await prepareLicenseAccess();
-    if (!licenseAccess) return;
     setBusy(true);
     setStep("scheme");
     updateFollowActivity({ title: "正在理解关注目录", detail: `结合 ${state.groups.filter((group) => group.id >= 0).length} 个现有分组生成方案` });
@@ -311,11 +297,10 @@
       const existing = state.groups.filter((group) => group.id >= 0).map((group) => ({ id: group.id, name: group.name, count: group.count }));
       const instruction = el.followInstructionInput.value.trim() || "按照账号主要内容和用途整理，分类清晰实用；无法判断的放入待确认。";
       const payload = await callAi([
-        { role: "system", content: "你是B站关注整理助手。只返回JSON。给出3种不同粒度的分组方案，每个方案包含name、description、categories；每个category包含name、description、existingGroupId、existingGroupName、matchConfidence、matchReason。优先复用现有分组，仅当语义明确一致时填写 existingGroupId；不确定时留空，不要猜测。分组名不超过16个字符，必须包含待确认，不要凭空判断账号内容。" },
+        { role: "system", content: "你是B站关注整理助手。只返回严格 JSON：{schemes:[{name,description,categories:[{name,description,existingGroupId,existingGroupName,matchConfidence,matchReason}]}]}。给出3种不同粒度的分组方案。优先复用现有分组，仅当语义明确一致时填写 existingGroupId；不确定时留空，不要猜测。分组名不超过16个字符，必须包含待确认，不要凭空判断账号内容。" },
         { role: "user", content: JSON.stringify({ instruction, existingGroups: existing, accounts: sample }) }
       ]);
       state.schemes = normalizeSchemes(payload);
-      await BiliLicense.consumeTrial("following", licenseAccess);
       state.schemeIndex = 0;
       state.assignments.clear();
       state.selected.clear();

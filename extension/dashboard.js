@@ -11,8 +11,12 @@ const STORAGE_KEYS = {
   snapshots: "snapshots.v1",
   scanTask: "scanTask.v1",
   actionTask: "actionTask.v1",
-  cooldown: "taskSafety.cooldown.v1"
+  cooldown: "taskSafety.cooldown.v1",
+  followingStatsCache: "followingStats.cache.v1"
 };
+
+const FOLLOWING_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+const FOLLOWING_CACHE_LIMIT = 10000;
 
 const DEFAULT_SETTINGS = {
   settingsVersion: 3,
@@ -56,18 +60,22 @@ const state = {
   totalCount: 0,
   running: false,
   stopRequested: false,
+  autoResumeWaiting: false,
+  paceOverride: null,
   logs: [],
   settings: { ...DEFAULT_SETTINGS },
   safetySettings: { ...BiliTaskSafety.DEFAULTS },
   cooldown: null,
   scanTask: null,
   actionTask: null,
+  followingStatsCache: {},
   progress: {
     startedAt: null,
     target: null,
     batch: 0,
     enriched: 0,
     failed: 0,
+    lookupRequests: 0,
     currentAccount: "",
     stage: "等待开始"
   },
@@ -154,6 +162,7 @@ const elements = {
   candidateBody: $("#candidateBody"),
   selectAllBtn: $("#selectAllBtn"),
   clearSelectionBtn: $("#clearSelectionBtn"),
+  executeSelectAllBtn: $("#executeSelectAllBtn"),
   exportBtn: $("#exportBtn"),
   executeBtn: $("#executeBtn"),
   selectionCount: $("#selectionCount"),
@@ -246,7 +255,7 @@ function updateSafetyIndicator(label = "") {
 }
 
 async function waitForSafePace(completedCount) {
-  const pacing = BiliTaskSafety.nextDelay(state.safetySettings, completedCount);
+  const pacing = BiliTaskSafety.nextDelay({ ...state.safetySettings, profile: state.paceOverride || state.safetySettings.profile }, completedCount);
   const deadline = Date.now() + pacing.delay;
   while (!state.stopRequested && Date.now() < deadline) {
     const remaining = deadline - Date.now();
@@ -254,6 +263,27 @@ async function waitForSafePace(completedCount) {
     await BiliTaskSafety.sleep(Math.min(500, remaining));
   }
   updateSafetyIndicator();
+}
+
+async function waitForLookupPace(completedCount, weight = 1) {
+  const pacing = BiliTaskSafety.nextLookupDelay(completedCount, Math.random(), weight);
+  const deadline = Date.now() + pacing.delay;
+  while (!state.stopRequested && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    updateSafetyIndicator(pacing.rest ? `资料补查主动休息 · ${BiliTaskSafety.formatDuration(remaining)}` : "控制资料补查节奏");
+    await BiliTaskSafety.sleep(Math.min(500, remaining));
+  }
+  updateSafetyIndicator();
+}
+
+function cachedFollowingStat(mid) {
+  const entry = state.followingStatsCache[String(mid)];
+  return entry && Date.now() - Number(entry.fetchedAt || 0) <= FOLLOWING_CACHE_TTL ? entry : null;
+}
+
+async function persistFollowingStatsCache() {
+  state.followingStatsCache = BiliTaskSafety.pruneCache(state.followingStatsCache, FOLLOWING_CACHE_TTL, Date.now(), FOLLOWING_CACHE_LIMIT);
+  await writeStorage(STORAGE_KEYS.followingStatsCache, state.followingStatsCache);
 }
 
 async function activateCooldown(error) {
@@ -265,9 +295,31 @@ async function activateCooldown(error) {
 function cooldownBlocked() {
   const remaining = BiliTaskSafety.remainingCooldown(state.cooldown);
   if (!remaining) return false;
-  showToast(`批量操作仍在冷却，请等待 ${BiliTaskSafety.formatDuration(remaining)}`, true);
+  showToast(`B站请求仍在冷却，请等待 ${BiliTaskSafety.formatDuration(remaining)}`, true);
   updateSafetyIndicator();
   return true;
+}
+
+async function waitForCooldownEnd() {
+  while (!state.stopRequested) {
+    const remaining = BiliTaskSafety.remainingCooldown(state.cooldown);
+    if (remaining <= 0) return true;
+    updateSafetyIndicator(`冷却中 · ${BiliTaskSafety.formatDuration(remaining)} · 结束后自动继续`);
+    await BiliTaskSafety.sleep(Math.min(1000, remaining));
+  }
+  return false;
+}
+
+async function autoResumeAfterCooldown(taskId) {
+  state.autoResumeWaiting = true;
+  updateControls();
+  try {
+    if (state.actionTask?.id !== taskId) return;
+    await executeSelected(true);
+  } finally {
+    state.autoResumeWaiting = false;
+    updateControls();
+  }
 }
 
 const panelAnimations = new WeakMap();
@@ -479,6 +531,7 @@ async function sendToBili(type, payload = {}) {
   if (!response?.ok) {
     const error = new Error(response?.error || "B站页面请求失败");
     error.code = response?.code;
+    error.operation = response?.operation || type;
     throw error;
   }
   return response.data;
@@ -776,33 +829,47 @@ async function fillFollowingStats(items, target, batch) {
     .filter(({ item }) => item.follower == null || item.follower === 0);
   if (!pending.length) return results;
 
-  let cursor = 0;
   const failures = [];
-  const worker = async () => {
-    while (!state.stopRequested) {
-      const taskIndex = cursor;
-      cursor += 1;
-      if (taskIndex >= pending.length) return;
-      const { item, index } = pending[taskIndex];
-      updateProgress(state.scannedCount, target, `正在补全粉丝数：${item.name}`, {
-        stage: "自动补全核心数据",
-        batch,
-        currentAccount: item.name
-      });
-      try {
-        const stat = await sendToBili("getRelationStat", { mid: item.mid });
-        results[index] = { ...item, follower: stat.follower, following: stat.following };
-        state.progress.enriched += 1;
-      } catch (error) {
-        failures.push({ mid: item.mid, name: item.name, error: error.message });
-        state.progress.failed += 1;
-      }
+  let dirty = 0;
+  for (const { item, index } of pending) {
+    if (state.stopRequested) break;
+    updateProgress(state.scannedCount, target, `正在补全粉丝数：${item.name}`, {
+      stage: "自动补全核心数据",
+      batch,
+      currentAccount: item.name
+    });
+    const cached = cachedFollowingStat(item.mid);
+    if (cached && Number.isFinite(Number(cached.follower))) {
+      results[index] = { ...item, follower: Number(cached.follower), following: Number(cached.following || 0) };
+      state.progress.enriched += 1;
       renderProgressDetails();
-      await sleep(80);
+      continue;
     }
-  };
-
-  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, () => worker()));
+    try {
+      const stat = await sendToBili("getRelationStat", { mid: item.mid });
+      results[index] = { ...item, follower: stat.follower, following: stat.following };
+      state.followingStatsCache[String(item.mid)] = { ...(cached || {}), follower: stat.follower, following: stat.following, fetchedAt: Date.now() };
+      state.progress.enriched += 1;
+      state.progress.lookupRequests = Number(state.progress.lookupRequests || 0) + 1;
+      dirty += 1;
+      if (dirty >= 10) {
+        await persistFollowingStatsCache();
+        dirty = 0;
+      }
+    } catch (error) {
+      if (BiliTaskSafety.isRiskError(error)) {
+        state.stopRequested = true;
+        await persistFollowingStatsCache();
+        await activateCooldown(error);
+        throw error;
+      }
+      state.progress.failed += 1;
+      failures.push({ mid: item.mid, name: item.name, error: error.message });
+    }
+    renderProgressDetails();
+    if (!state.stopRequested) await waitForLookupPace(state.progress.lookupRequests, state.progress.lookupRequests > 500 ? 1.5 : 1);
+  }
+  if (dirty > 0) await persistFollowingStatsCache();
   if (failures.length) {
     await addLog("自动补全", `${failures.length} 个账号的粉丝数读取失败`, { failures }, "error");
   }
@@ -838,6 +905,7 @@ function hydrateScanTask(task) {
 async function scan(forceRestart = false) {
   if (state.running) return;
   if (!state.session && !(await connectToBili())) return;
+  if (cooldownBlocked()) return;
 
   const requestedKind = state.tab === "fans" ? "fans" : "following";
   const resumable = !forceRestart && state.scanTask
@@ -863,7 +931,7 @@ async function scan(forceRestart = false) {
     state.scannedCount = 0;
     state.totalCount = 0;
     state.progress = {
-      startedAt: Date.now(), target: null, batch: 0, enriched: 0, failed: 0,
+      startedAt: Date.now(), target: null, batch: 0, enriched: 0, failed: 0, lookupRequests: 0,
       currentAccount: "", stage: "准备扫描"
     };
     state.scanTask = {
@@ -946,12 +1014,25 @@ async function scan(forceRestart = false) {
             updateProgress(state.scannedCount, target, `正在补查：${item.name}`, {
               stage: "公开资料补查", batch, currentAccount: item.name
             });
-            const detail = await sendToBili("getAccountDetail", { mid: item.mid });
+            const cached = cachedFollowingStat(item.mid);
+            let detail = cached?.detailFetchedAt && Date.now() - Number(cached.detailFetchedAt) <= FOLLOWING_CACHE_TTL ? cached.detail : null;
+            if (!detail) {
+              detail = await sendToBili("getAccountDetail", { mid: item.mid });
+              state.progress.lookupRequests = Number(state.progress.lookupRequests || 0) + 2;
+              state.followingStatsCache[String(item.mid)] = { ...(cached || {}), ...detail, detail, fetchedAt: Date.now(), detailFetchedAt: Date.now() };
+              await persistFollowingStatsCache();
+              await waitForLookupPace(state.progress.lookupRequests, state.progress.lookupRequests > 500 ? 3 : 2);
+            }
             item = { ...item, ...detail, follower: detail.follower ?? item.follower, following: detail.following ?? item.following };
             state.progress.enriched += 1;
-            await sleep(300);
           } catch (error) {
             item = { ...item, activityKnown: false, lastPostAt: null, neverPosted: null, isAbnormal: null, detailError: error.message };
+            if (BiliTaskSafety.isRiskError(error)) {
+              state.stopRequested = true;
+              await persistFollowingStatsCache();
+              await activateCooldown(error);
+              throw error;
+            }
             state.progress.failed += 1;
             await addLog("补查", `${item.name} 的公开资料读取失败`, { mid: item.mid, error: error.message }, "error");
           }
@@ -981,13 +1062,20 @@ async function scan(forceRestart = false) {
         break;
       }
       await persistScanTask();
-      if (!state.stopRequested) await sleep(500);
+      if (!state.stopRequested) await waitForLookupPace(0);
     }
   } catch (error) {
     failedError = error;
-    state.progress.stage = `扫描暂停：${error.message}`;
-    await addLog("扫描", error.message, { code: error.code, taskId: state.scanTask.id }, "error");
-    showToast(`扫描已暂停：${error.message}`, true);
+    const riskLimited = BiliTaskSafety.isRiskError(error);
+    if (riskLimited && !BiliTaskSafety.remainingCooldown(state.cooldown)) await activateCooldown(error);
+    const pauseMessage = riskLimited ? BiliTaskSafety.riskPauseMessage(error) : `扫描暂停：${error.message}`;
+    state.progress.stage = pauseMessage;
+    await addLog("扫描", pauseMessage, {
+      code: error.code,
+      requestStage: error.operation || "unknown",
+      taskId: state.scanTask.id
+    }, riskLimited ? "warning" : "error");
+    showToast(pauseMessage, true);
     if (error.code === -101 || /登录/.test(error.message)) await connectToBili();
   } finally {
     const paused = state.stopRequested || Boolean(failedError);
@@ -1016,7 +1104,9 @@ async function scan(forceRestart = false) {
     });
     const completedTarget = paused ? (state.progress.target || Math.max(state.scannedCount, 1)) : Math.max(state.scannedCount, 1);
     updateProgress(state.scannedCount, completedTarget, paused ? "扫描已暂停" : "扫描完成", {
-      stage: paused ? "已保存游标，可继续扫描" : "扫描与筛选完成"
+      stage: paused && failedError && BiliTaskSafety.isRiskError(failedError)
+        ? `${BiliTaskSafety.riskPauseMessage(failedError)}；已保存进度`
+        : paused ? "已保存游标，可继续扫描" : "扫描与筛选完成"
     });
     state.running = false;
     setActivity();
@@ -1149,13 +1239,18 @@ function updateControls() {
   elements.scanBtn.textContent = canResumeScan ? "继续扫描" : state.scannedCount ? "重新扫描" : "开始扫描";
   elements.restartScanBtn.classList.toggle("is-hidden", !canResumeScan);
   elements.restartScanBtn.disabled = state.running || !connected;
-  elements.stopBtn.disabled = !state.running;
-  elements.selectAllBtn.disabled = state.running || !hasItems;
-  elements.clearSelectionBtn.disabled = state.running || count === 0;
+  elements.stopBtn.disabled = !(state.running || state.autoResumeWaiting);
+  elements.selectAllBtn.disabled = state.running || state.autoResumeWaiting || !hasItems;
+  elements.clearSelectionBtn.disabled = state.running || state.autoResumeWaiting || count === 0;
+  elements.executeSelectAllBtn.disabled = state.running || state.autoResumeWaiting || !hasItems;
   elements.exportBtn.disabled = !hasItems;
-  elements.executeBtn.disabled = state.running || count === 0 || count > 50 || !connected;
-  elements.executeBtn.textContent = canResumeAction ? "继续任务" : "执行已选操作";
-  elements.selectionCount.textContent = count > 50 ? `已选择 ${count} 项（单批上限 50）` : `已选择 ${count} 项`;
+  elements.executeBtn.disabled = state.running || state.autoResumeWaiting || count === 0 || !connected;
+  elements.executeBtn.textContent = state.autoResumeWaiting
+    ? "冷却后自动继续"
+    : canResumeAction
+      ? `继续执行（剩余 ${count} 项）`
+      : count ? `执行已选操作（${count} 项）` : "执行已选操作";
+  elements.selectionCount.textContent = `已选择 ${count} 项`;
 }
 
 function chooseAll(value) {
@@ -1165,10 +1260,17 @@ function chooseAll(value) {
   renderCandidates();
 }
 
-async function executeSelected() {
+async function executeSelected(autoResume = false) {
   let items = selectedItems();
-  if (!items.length || items.length > 50 || state.running) return;
-  if (cooldownBlocked()) return;
+  if (!items.length || state.running) return;
+  if (autoResume) {
+    state.stopRequested = false;
+    const resumed = await waitForCooldownEnd();
+    if (!resumed) return;
+    updateSafetyIndicator();
+  } else if (cooldownBlocked()) return;
+
+  const totalSelected = items.length;
 
   const isFans = state.tab === "fans";
   const action = isFans ? elements.fanActionSelect.value : "unfollow";
@@ -1181,12 +1283,12 @@ async function executeSelected() {
     && state.actionTask.action === action
     && selectionBelongsToActionTask(state.actionTask, items);
 
-  if (activeTask && !resumable) {
+  if (activeTask && !resumable && !autoResume) {
     if (!confirm(`当前还有一个暂停的“${state.actionTask.actionLabel}”任务。开始新的清理任务会结束该任务，是否继续？`)) return;
   }
 
   if (resumable) {
-    if (!confirm(`继续任务 #${state.actionTask.id.slice(0, 8)}？\n\n将重试当前选中的 ${items.length} 项，已经验证生效的项目不会重复操作。`)) return;
+    if (!autoResume && !confirm(`继续任务 #${state.actionTask.id.slice(0, 8)}？\n\n本次将自动执行剩余 ${items.length} 项；已经验证生效的项目不会重复操作。`)) return;
     const selectedMids = new Set(items.map((item) => String(item.mid)));
     state.actionTask.items.forEach((item) => {
       item.selected = item.status !== "已验证生效" && selectedMids.has(String(item.mid));
@@ -1195,8 +1297,8 @@ async function executeSelected() {
     items = state.items.filter((item) => selectedMids.has(String(item.mid)) && item.status !== "已验证生效");
   } else {
     const profile = BiliTaskSafety.PROFILES[state.safetySettings.profile];
-    const warning = `执行前检查\n· B站连接：正常\n· 待处理：${items.length} 项\n· 执行节奏：${profile.label}模式（自动间隔与休息）\n· 恢复保障：逐项保存状态，刷新后可恢复\n\n该操作会立即修改你的 B站关系，并在提交后重新验证状态。`;
-    if (!confirm(`${warning}\n\n确认对 ${items.length} 个账号执行“${actionLabel}”吗？`)) return;
+    const warning = `执行前检查\n· B站连接：正常\n· 待处理：${totalSelected} 项（一次自动执行全部）\n· 执行节奏：${profile.label}模式（自动间隔与休息）\n· 恢复保障：逐项保存状态，刷新后可恢复\n\n该操作会立即修改你的 B站关系，并在提交后重新验证状态。`;
+    if (!confirm(`${warning}\n\n确认对 ${totalSelected} 个账号执行“${actionLabel}”吗？`)) return;
 
     await saveSettings();
     const backup = {
@@ -1238,6 +1340,7 @@ async function executeSelected() {
     else if (item.status === "待确认") result.unverified += 1;
     return result;
   }, { success: 0, failed: 0, unverified: 0 });
+  let pausedByRisk = false;
   try {
     for (let index = 0; index < items.length && !state.stopRequested; index += 1) {
       const item = items[index];
@@ -1245,7 +1348,7 @@ async function executeSelected() {
       if (taskItem && taskItem.status === "已验证生效") continue;
       item.status = "执行中";
       renderCandidates();
-      updateProgress(index, items.length, `${actionLabel}：${item.name}`, { stage: "执行关系操作", batch: index + 1, updateTarget: false });
+      updateProgress(index, items.length, `${actionLabel}：${item.name}`, { stage: "执行关系操作", updateTarget: false });
       try {
         const result = await sendToBili("modifyRelation", { mid: item.mid, action });
         if (result.ok && result.verified) {
@@ -1272,8 +1375,10 @@ async function executeSelected() {
         await addLog("执行", `${actionLabel}失败：${item.name} · ${error.message}`, { mid: item.mid, action, code: error.code }, "error");
         if (BiliTaskSafety.isRiskError(error)) {
           state.stopRequested = true;
+          pausedByRisk = true;
+          state.paceOverride = "conservative";
           await activateCooldown(error);
-          showToast("检测到频控或风控，任务已自动暂停", true);
+          showToast("检测到频控或风控，冷却结束后将自动继续剩余任务", true);
         }
       }
       state.actionTask.status = state.stopRequested ? "paused" : "running";
@@ -1281,7 +1386,7 @@ async function executeSelected() {
       await writeStorage(STORAGE_KEYS.actionTask, state.actionTask);
       renderCandidates();
       const current = counts();
-      updateProgress(index + 1, items.length, `累计生效 ${current.success} · 未生效 ${current.failed} · 待确认 ${current.unverified}`, { stage: "回查关系状态", batch: index + 1, updateTarget: false });
+      updateProgress(index + 1, items.length, `累计生效 ${current.success} · 未生效 ${current.failed} · 待确认 ${current.unverified}`, { stage: "回查关系状态", updateTarget: false });
       if (!state.stopRequested && index < items.length - 1) await waitForSafePace(index + 1);
     }
   } finally {
@@ -1298,6 +1403,11 @@ async function executeSelected() {
     updateControls();
     hideProgressSoon();
     showToast(`任务${state.actionTask.status === "paused" ? "已暂停，可继续" : "已完成"}：累计生效 ${finalCounts.success}，未生效 ${finalCounts.failed}，待确认 ${finalCounts.unverified}`, finalCounts.failed > 0 || finalCounts.unverified > 0);
+    if (state.actionTask.status === "completed") {
+      state.paceOverride = null;
+    } else if (pausedByRisk) {
+      void autoResumeAfterCooldown(state.actionTask.id);
+    }
   }
 }
 
@@ -1323,6 +1433,46 @@ function exportSnapshot() {
   });
 }
 
+function diagnosticSettings(settings) {
+  const hiddenKeys = new Set(["whitelist", "includeKeywords", "excludeKeywords", "riskKeywords"]);
+  return Object.fromEntries(Object.entries(settings || {}).filter(([key]) => !hiddenKeys.has(key)));
+}
+
+function diagnosticTaskSummary(task) {
+  if (!task || typeof task !== "object") return null;
+  const items = Array.isArray(task.items) ? task.items : [];
+  return {
+    id: String(task.id || "").slice(0, 36),
+    mode: task.mode || null,
+    action: task.action || null,
+    status: task.status || null,
+    createdAt: task.createdAt || null,
+    updatedAt: task.updatedAt || null,
+    completedAt: task.completedAt || null,
+    nextPage: Number(task.nextPage || 0) || null,
+    nextOffset: Number(task.nextOffset || 0),
+    scannedCount: Number(task.scannedCount || 0),
+    items: BiliTaskSafety.taskSummary(items)
+  };
+}
+
+function diagnosticOrganizerSnapshot(snapshot, type) {
+  const operations = type === "favorites" ? snapshot?.operations : snapshot?.items;
+  const invalidCleanup = Array.isArray(snapshot?.invalidCleanup) ? snapshot.invalidCleanup : [];
+  return {
+    id: String(snapshot?.id || "").slice(0, 36),
+    type,
+    status: snapshot?.status || null,
+    mode: snapshot?.operationMode || snapshot?.mode || null,
+    createdAt: snapshot?.createdAt || null,
+    operations: BiliTaskSafety.taskSummary(operations),
+    invalidCleanup: invalidCleanup.length ? BiliTaskSafety.taskSummary(invalidCleanup) : null,
+    createdTargetCount: Array.isArray(snapshot?.createdFolderIds)
+      ? snapshot.createdFolderIds.length
+      : Array.isArray(snapshot?.createdGroups) ? snapshot.createdGroups.length : 0
+  };
+}
+
 async function exportDiagnostic() {
   const stored = await chrome.storage.local.get([
     STORAGE_KEYS.settings,
@@ -1333,7 +1483,9 @@ async function exportDiagnostic() {
     "followingOrganizer.snapshots.v1"
   ]);
   const manifest = chrome.runtime.getManifest();
-  const cleanerSettings = { ...(stored[STORAGE_KEYS.settings] || {}) };
+  const cleanerSettings = diagnosticSettings(stored[STORAGE_KEYS.settings] || {});
+  const favoriteSnapshots = (stored["favorites.snapshots.v1"] || []).slice(0, 5);
+  const followingSnapshots = (stored["followingOrganizer.snapshots.v1"] || []).slice(0, 5);
   downloadJson(`bili-diagnostic-${Date.now()}.json`, {
     exportedAt: new Date().toISOString(),
     extension: { name: manifest.name, version: manifest.version, userAgent: navigator.userAgent },
@@ -1341,14 +1493,14 @@ async function exportDiagnostic() {
     safety: { settings: state.safetySettings, cooldown: stored[STORAGE_KEYS.cooldown] || null },
     cleaner: {
       settings: cleanerSettings,
-      activeScan: stored[STORAGE_KEYS.scanTask] || null,
-      activeAction: stored[STORAGE_KEYS.actionTask] || null
+      activeScan: diagnosticTaskSummary(stored[STORAGE_KEYS.scanTask]),
+      activeAction: diagnosticTaskSummary(stored[STORAGE_KEYS.actionTask])
     },
-    favorites: (stored["favorites.snapshots.v1"] || []).slice(0, 5),
-    followingOrganizer: (stored["followingOrganizer.snapshots.v1"] || []).slice(0, 5),
-    recentLogs: state.logs.slice(0, 200)
+    favorites: favoriteSnapshots.map((snapshot) => diagnosticOrganizerSnapshot(snapshot, "favorites")),
+    followingOrganizer: followingSnapshots.map((snapshot) => diagnosticOrganizerSnapshot(snapshot, "following")),
+    recentLogs: state.logs.slice(0, 200).map((entry) => ({ timestamp: entry.timestamp, type: entry.type, level: entry.level }))
   });
-  showToast("诊断信息已导出，文件中不包含 AI 密钥");
+  showToast("脱敏诊断已导出，不包含 API 密钥、完整 UID、昵称或标题");
 }
 
 function showCleanerMode(mode) {
@@ -1542,6 +1694,7 @@ function bindEvents() {
   });
   elements.selectAllBtn.addEventListener("click", () => chooseAll(true));
   elements.clearSelectionBtn.addEventListener("click", () => chooseAll(false));
+  elements.executeSelectAllBtn.addEventListener("click", () => chooseAll(true));
   elements.candidatePrevBtn.addEventListener("click", () => { state.candidatePage -= 1; renderCandidates(); });
   elements.candidateNextBtn.addEventListener("click", () => { state.candidatePage += 1; renderCandidates(); });
   elements.executeBtn.addEventListener("click", executeSelected);
@@ -1569,6 +1722,7 @@ function bindEvents() {
 async function init() {
   state.safetySettings = BiliTaskSafety.normalizeSettings(await readStorage(BiliTaskSafety.STORAGE_KEY, BiliTaskSafety.DEFAULTS));
   state.cooldown = await readStorage(STORAGE_KEYS.cooldown, null);
+  state.followingStatsCache = BiliTaskSafety.pruneCache(await readStorage(STORAGE_KEYS.followingStatsCache, {}), FOLLOWING_CACHE_TTL, Date.now(), FOLLOWING_CACHE_LIMIT);
   if (!BiliTaskSafety.remainingCooldown(state.cooldown)) state.cooldown = null;
   elements.safetyProfileSelect.value = state.safetySettings.profile;
   elements.safetyCooldownSelect.value = String(state.safetySettings.cooldownMinutes);

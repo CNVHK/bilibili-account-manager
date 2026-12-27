@@ -46,7 +46,7 @@
         </div>
         <div class="sidebar-footer">
           <a class="author-link" href="https://space.bilibili.com/515235067" target="_blank" rel="noreferrer">作者主页 · ElectroByte</a>
-          <a id="qqGroupLink" class="is-hidden" href="#" target="_blank" rel="noreferrer">交流QQ群</a>
+          <span class="author-link sidebar-contact">交流QQ群 715809783</span>
         </div>
       </aside>
 
@@ -170,7 +170,7 @@
               <p id="resultSummary" class="muted">连接 B站后开始扫描。</p>
             </div>
             <div class="header-actions">
-              <button id="selectAllBtn" class="button button-ghost" disabled>选择全部候选</button>
+              <button id="selectAllBtn" class="button button-primary" disabled>选择全部候选</button>
               <button id="clearSelectionBtn" class="button button-ghost" disabled>清空选择</button>
               <button id="exportBtn" class="button button-ghost" disabled>导出当前备份</button>
             </div>
@@ -216,9 +216,10 @@
           </div>
 
           <div class="execute-bar">
+            <button id="executeSelectAllBtn" class="button button-ghost" type="button" disabled>全选候选</button>
             <div>
               <strong id="selectionCount">已选择 0 项</strong>
-              <p class="muted">单次最多处理 50 项。</p>
+              <p class="muted">一次自动执行全部已选项目；内置节奏控制，逐项间隔并主动休息。</p>
             </div>
             <div class="table-pager"><button id="candidatePrevBtn" class="button button-ghost" type="button">上一页</button><span id="candidatePageText">第 1 / 1 页</span><button id="candidateNextBtn" class="button button-ghost" type="button">下一页</button></div>
             <div id="fanActionWrap" class="fan-action is-hidden">
@@ -286,7 +287,7 @@
             <button id="followScanBtn" class="button button-primary">扫描关注</button>
           </div>
           <div class="favorite-ai-panel">
-            <div class="ai-panel-title"><h3>告诉 AI 你想怎么整理</h3><span class="pro-mini-badge">AI Pro</span></div>
+            <div class="ai-panel-title"><h3>告诉 AI 你想怎么整理</h3></div>
             <textarea id="followInstructionInput" placeholder="例如：按照账号主要内容和用途整理，分类保持清晰实用；无法判断的放入待确认。"></textarea>
             <p class="field-note">AI 会参考现有分组并提出可编辑方案，不会直接修改你的关注。</p>
             <button id="followGenerateBtn" class="button button-secondary" disabled>生成分组方案</button>
@@ -376,7 +377,7 @@
             <div class="favorite-scan-actions"><button id="favoriteScanBtn" class="button button-primary">扫描收藏夹</button><button id="favoriteScanPauseBtn" class="button button-ghost" disabled>暂停扫描</button><button id="favoriteScanRestartBtn" class="button button-ghost is-hidden">重新开始</button></div>
           </div>
           <div class="favorite-ai-panel">
-            <div class="ai-panel-title"><h3>告诉 AI 你想怎么整理</h3><span class="pro-mini-badge">AI Pro</span></div>
+            <div class="ai-panel-title"><h3>告诉 AI 你想怎么整理</h3></div>
             <textarea id="favoriteInstructionInput" rows="4" placeholder="例如：按照内容主题和使用场景整理，相近内容可以合并；难以判断的内容先放入待确认。也可以补充哪些内容需要细分，或哪些信息不应作为分类依据。"></textarea>
             <p class="field-note">失效视频不会发送给 AI；其余仅发送标题、简介、标签、分区、UP 主与时长。</p>
             <button id="favoriteGenerateBtn" class="button button-secondary" disabled>生成分类方案</button>
@@ -443,35 +444,13 @@
               <button class="theme-option" data-theme-value="terminal"><span class="theme-preview theme-preview-terminal"></span><strong>终端</strong><small>方正网格与荧光信号</small></button>
             </div>
           </section>
-          <section class="settings-card settings-card-wide license-card">
-            <div class="license-card-copy">
-              <div class="license-card-headline"><span id="licenseStatusBadge" class="license-status-badge">免费版</span><span class="license-price">内测永久版 ¥9.9</span></div>
-              <h3 id="licenseStatusTitle">先试用，再决定是否购买</h3>
-              <p id="licenseStatusDetail" class="muted">关注整理与收藏整理各有 50 项试用额度，按成功分析数量扣除。</p>
-              <div class="license-purchase-facts"><span>¥9.9 一次买断</span><span>绑定 1 个 B站 UID</span><span>API 费用另计</span><span>人工核款发码</span></div>
-              <div class="license-feature-row">
-                <div><span>AI 收藏整理</span><strong id="favoriteTrialStatus">读取中</strong></div>
-                <div><span>AI 关注整理</span><strong id="followingTrialStatus">读取中</strong></div>
-                <div><span>授权编号</span><strong id="licenseIdText">尚未激活</strong></div>
-                <div><span>绑定账号</span><strong id="licenseBoundMidText">购买时绑定</strong></div>
-              </div>
-            </div>
-            <div class="license-card-action">
-              <div id="licenseActivateWrap" class="license-activate-wrap">
-                <label>激活码<textarea id="licenseActivateInput" rows="3" spellcheck="false" placeholder="粘贴以 BAM1 开头的激活码"></textarea></label>
-                <button id="licenseActivateBtn" class="button button-primary">验证并激活</button>
-              </div>
-              <button id="licensePurchaseBtn" class="button button-secondary">查看购买与售后说明</button>
-              <button id="licenseDeactivateBtn" class="button button-ghost is-hidden">移除当前浏览器授权</button>
-              <p class="field-note">激活仅在本机验证。购买时需提供绑定 UID；其他 B站数据和 API Key 不会发送给作者。</p>
-            </div>
-          </section>
           <section class="settings-card">
             <div class="settings-card-head"><div><h3>AI 服务</h3><p class="muted">关注整理与收藏整理共用这套配置。</p></div></div>
             <div class="settings-form">
-              <label>服务提供方<select id="favoriteProviderSelect"><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option></select></label>
+              <label>服务提供方<select id="favoriteProviderSelect"><option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="zhipu">智谱 GLM</option><option value="moonshot">月之暗面 Kimi</option><option value="qwen">通义千问 Qwen</option><option value="ollama">Ollama（本机）</option><option value="custom">自定义 OpenAI 兼容接口</option></select></label>
               <label>模型<input id="favoriteModelInput" value="gpt-4.1-mini"></label>
-              <label>访问密钥<input id="favoriteApiKeyInput" type="password" autocomplete="off" placeholder="输入服务商提供的密钥"></label>
+              <label id="favoriteCustomUrlLabel" class="is-hidden">接口地址<input id="favoriteCustomUrlInput" placeholder="https://example.com/v1"></label>
+              <label>访问密钥<input id="favoriteApiKeyInput" type="password" autocomplete="off" placeholder="服务商密钥；Ollama 本机接口可留空"></label>
               <label class="check-row"><input id="favoriteRememberKeyInput" type="checkbox">在本机保存密钥</label>
               <p class="field-note">不开启保存时，密钥只保留到当前扩展页面关闭。共用电脑不建议保存。</p>
               <button id="favoriteSaveSettingsBtn" class="button button-primary">保存 AI 设置</button>
@@ -500,47 +479,10 @@
     </main>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <div id="licenseModal" class="license-modal is-hidden" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="licenseModalTitle">
-      <div class="license-dialog">
-        <button id="licenseModalCloseBtn" class="license-dialog-close" type="button" aria-label="关闭">×</button>
-        <header class="license-dialog-head">
-          <div class="license-dialog-mark">PRO</div>
-          <div>
-            <p class="settings-kicker">ElectroByte 内测授权</p>
-            <h2 id="licenseModalTitle">解锁 AI 整理</h2>
-            <p id="licenseModalDescription" class="muted">一次买断；AI 调用使用你自己的 API Key。</p>
-          </div>
-        </header>
-        <div class="license-purchase-summary">
-          <div class="license-dialog-price"><strong>¥9.9</strong><span>永久解锁 AI 关注与收藏整理</span></div>
-          <div class="license-purchase-identity">
-            <div><span>请核对绑定账号并发送给客服</span><strong id="licensePurchaseUid">读取当前 UID…</strong></div>
-            <button id="licenseCopyUidBtn" class="button button-ghost" type="button">复制 UID</button>
-          </div>
-        </div>
-        <section class="license-purchase-notice" aria-labelledby="licensePurchaseNoticeTitle">
-          <h3 id="licensePurchaseNoticeTitle">付款前请确认</h3>
-          <div><strong>授权与费用</strong><p>激活码永久绑定上方 UID，签发后不可更换。模型 API Key 与调用费用由你自行承担。</p></div>
-          <div><strong>接口与维护</strong><p>本工具并非 B站官方产品。“永久”仅指授权期限；接口变化时会尽力维护。</p></div>
-          <div><strong>交付与隐私</strong><p>核款后人工发码，成功激活后不支持无理由退款。仅保留售后所需 UID、联系方式与交易参考。</p></div>
-        </section>
-        <div class="license-purchase-contact">
-          <div class="license-support-card">
-            <div><span>购买与售后</span><strong id="licenseSupportValue">客服 QQ 待公布</strong></div>
-            <button id="licenseSupportBtn" class="button button-secondary" type="button" disabled>客服 QQ 待公布</button>
-          </div>
-        </div>
-        <div class="license-activation-row">
-          <label>已有激活码<textarea id="licenseModalActivateInput" rows="2" spellcheck="false" placeholder="粘贴以 BAM1 开头的激活码"></textarea></label>
-          <div class="license-dialog-actions"><button id="licenseModalActivateBtn" class="button button-primary">验证并激活</button><button id="licenseModalLaterBtn" class="button button-ghost">稍后再说</button></div>
-        </div>
-        <p class="license-dialog-note">购买前可以继续使用剩余试用额度；已经开始的执行任务与回退功能不会被锁定。</p>
-      </div>
-    </div>
     <script src="task-safety.js"></script>
+    <script src="ai-schema.js"></script>
     <script src="incremental-baseline.js"></script>
     <script src="dashboard.js"></script>
-    <script src="license.js"></script>
     <script src="favorites.js"></script>
     <script src="following-organizer.js"></script>
   </body>

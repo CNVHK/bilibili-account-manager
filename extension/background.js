@@ -130,7 +130,13 @@ async function getRelationsPage(kind, page, pageSize) {
     ps: String(safePageSize),
     order: "desc"
   });
-  const data = await requestJson(`${endpoint}?${params.toString()}`);
+  let data;
+  try {
+    data = await requestJson(`${endpoint}?${params.toString()}`);
+  } catch (error) {
+    error.operation = "relations-page";
+    throw error;
+  }
   return {
     total: Number(data?.total || 0),
     list: Array.isArray(data?.list) ? data.list.map(normalizeRelation) : []
@@ -167,7 +173,13 @@ async function getFollowTagPage(tagId, page, pageSize) {
 async function getRelationStat(mid) {
   const safeMid = requireMid(mid);
   const params = new URLSearchParams({ vmid: safeMid });
-  const data = await requestJson(`/x/relation/stat?${params.toString()}`);
+  let data;
+  try {
+    data = await requestJson(`/x/relation/stat?${params.toString()}`);
+  } catch (error) {
+    error.operation = "relation-stat";
+    throw error;
+  }
   return {
     mid: safeMid,
     follower: Number(data?.follower || 0),
@@ -222,59 +234,6 @@ async function getCsrf() {
   return "";
 }
 
-async function modifyRelationFromBiliTab(mid, act, csrf) {
-  const tabs = await chrome.tabs.query({
-    url: ["https://www.bilibili.com/*", "https://space.bilibili.com/*"]
-  });
-  const tab = tabs.find((item) => item.id && /^https:\/\/space\.bilibili\.com\//.test(item.url || ""))
-    || tabs.find((item) => item.id);
-  if (!tab?.id) {
-    throw new BiliApiError("B站拒绝了后台写请求。请打开任意 B站页面后重试", 412);
-  }
-
-  const [result] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    world: "MAIN",
-    args: [String(mid), String(act), csrf],
-    func: async (targetMid, targetAct, csrfToken) => {
-      const body = new URLSearchParams({
-        fid: targetMid,
-        act: targetAct,
-        re_src: "11",
-        csrf: csrfToken,
-        csrf_token: csrfToken
-      });
-      const response = await fetch("https://api.bilibili.com/x/relation/modify", {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-          "X-Requested-With": "XMLHttpRequest"
-        },
-        body: body.toString()
-      });
-      let payload = null;
-      try {
-        payload = await response.json();
-      } catch (_error) {
-        payload = null;
-      }
-      return { httpOk: response.ok, status: response.status, payload };
-    }
-  });
-
-  const response = result?.result;
-  if (!response?.httpOk) {
-    throw new BiliApiError(`B站页面写请求失败：HTTP ${response?.status || "未知"}`, response?.status || null);
-  }
-  if (response.payload?.code !== 0) {
-    throw new BiliApiError(
-      response.payload?.message || response.payload?.msg || `接口错误 ${response.payload?.code}`,
-      response.payload?.code ?? null
-    );
-  }
-}
-
 async function getRelation(mid) {
   const safeMid = requireMid(mid);
   const params = new URLSearchParams({ fid: safeMid });
@@ -312,19 +271,14 @@ async function modifyRelation(mid, action) {
     csrf_token: csrf
   });
 
-  try {
-    await requestJson("/x/relation/modify", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-        "X-Requested-With": "XMLHttpRequest"
-      },
-      body: body.toString()
-    });
-  } catch (error) {
-    if (Math.abs(Number(error?.code)) !== 412 && !/HTTP 412/.test(error?.message || "")) throw error;
-    await modifyRelationFromBiliTab(safeMid, act, csrf);
-  }
+  await requestJson("/x/relation/modify", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest"
+    },
+    body: body.toString()
+  });
   let lastRelation = null;
   let lastError = null;
   for (const delay of [700, 1200, 2000]) {
@@ -631,12 +585,21 @@ async function modifyFavoriteResource(aid, addMediaIds = [], delMediaIds = []) {
   return { aid: safeAid, ok: false, verified: true, memberships, message: "接口已接受，但三次回查后收藏夹成员状态仍未变化" };
 }
 
-async function requestAi(provider, model, apiKey, messages) {
-  const endpoints = { openai: "https://api.openai.com/v1/chat/completions", deepseek: "https://api.deepseek.com/chat/completions" };
-  const endpoint = endpoints[provider];
-  if (!endpoint) throw new BiliApiError("不支持的 AI 服务提供方");
+async function requestAi(provider, model, apiKey, messages, baseUrl = "") {
+  const endpoints = {
+    openai: "https://api.openai.com/v1/chat/completions",
+    deepseek: "https://api.deepseek.com/chat/completions",
+    zhipu: "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    moonshot: "https://api.moonshot.cn/v1/chat/completions",
+    qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+    ollama: "http://localhost:11434/v1/chat/completions"
+  };
+  const endpoint = provider === "custom"
+    ? `${String(baseUrl || "").trim().replace(/\/+$/, "")}/chat/completions`
+    : endpoints[provider];
+  if (!endpoint || !/^https?:\/\//i.test(endpoint)) throw new BiliApiError("不支持的 AI 服务提供方或接口地址");
   const key = String(apiKey || "").trim();
-  if (!key) throw new BiliApiError("请先填写 AI API Key");
+  if (!key && provider !== "ollama" && provider !== "custom") throw new BiliApiError("请先填写 AI API Key");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 120000);
   let response;
@@ -644,7 +607,7 @@ async function requestAi(provider, model, apiKey, messages) {
     response = await fetch(endpoint, {
       method: "POST",
       signal: controller.signal,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      headers: key ? { "Content-Type": "application/json", Authorization: `Bearer ${key}` } : { "Content-Type": "application/json" },
       body: JSON.stringify({ model: String(model || "").trim(), messages, temperature: 0.2, response_format: { type: "json_object" } })
     });
   } catch (error) {
@@ -687,7 +650,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     createFavoriteFolder: () => createFavoriteFolder(message.title, message.intro),
     getFavoriteMemberships: () => getFavoriteMemberships(message.aid),
     modifyFavoriteResource: () => modifyFavoriteResource(message.aid, message.addMediaIds, message.delMediaIds),
-    requestAi: () => requestAi(message.provider, message.model, message.apiKey, message.messages)
+    requestAi: () => requestAi(message.provider, message.model, message.apiKey, message.messages, message.baseUrl)
   };
   const handler = handlers[message.type];
   if (!handler) {
@@ -701,7 +664,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .catch((error) => sendResponse({
       ok: false,
       error: error?.message || "请求失败",
-      code: error?.code ?? null
+      code: error?.code ?? null,
+      operation: error?.operation || null
     }));
   return true;
 });
