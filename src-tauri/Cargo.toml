@@ -1,6 +1,6 @@
 [package]
 name = "bili-manager"
-version = "1.0.4"
+version = "1.0.5"
 description = "免费开源的 B站账号管理工具（Windows 便携版 / Android APK）"
 authors = ["ElectroByte"]
 edition = "2021"

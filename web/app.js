@@ -367,8 +367,12 @@
     };
   }
 
+  function needsActivityLookup(c) {
+    return c.inactiveDays > 0 || c.recentPostMax !== null;
+  }
+
   function needsDetailLookup(c) {
-    return c.inactiveDays > 0 || c.totalPostsMax !== null || c.neverPosted || c.recentPostMax !== null || c.ratioMin > 0 || c.abnormalOnly;
+    return needsActivityLookup(c) || c.totalPostsMax !== null || c.neverPosted || c.ratioMin > 0 || c.abnormalOnly;
   }
 
   function needsFollowerLookup(c) {
@@ -530,6 +534,7 @@
 
     const kind = state.tab === "fans" ? "fans" : "following";
     const c = readCleanupCriteria();
+    const needActivity = kind === "following" && needsActivityLookup(c);
     const needDetail = kind === "following" && needsDetailLookup(c);
     const needFollower = kind === "following" && !needDetail && needsFollowerLookup(c);
 
@@ -555,17 +560,18 @@
 
           if (needDetail) {
             const cached = state.statsCache[item.mid];
-            if (cached && cached.hasDetail && Date.now() - cached.fetchedAt <= CACHE_TTL) {
+            const cacheHit = cached && cached.hasDetail && (!needActivity || cached.hasActivity) && Date.now() - cached.fetchedAt <= CACHE_TTL;
+            if (cacheHit) {
               item = { ...item, ...cached };
             } else {
               const weight = lookupCount >= 300 ? 1.8 : 1.2;
               const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
               if (!(await interruptibleSleep(pace.delay))) break;
               $("scanStatusText").textContent = `正在补查公开资料：${item.name}…`;
-              const detail = await BiliBridge.bili("getAccountDetail", { mid: item.mid });
+              const detail = await BiliBridge.bili("getAccountDetail", { mid: item.mid, needActivity });
               item = { ...item, ...detail };
               lookupCount += 1;
-              state.statsCache[item.mid] = { ...detail, hasDetail: true, fetchedAt: Date.now() };
+              state.statsCache[item.mid] = { ...(cached || {}), ...detail, hasDetail: true, hasActivity: needActivity || Boolean(cached?.hasActivity), fetchedAt: Date.now() };
             }
           } else if (needFollower && item.follower === null) {
             const cached = state.statsCache[item.mid];
@@ -685,19 +691,18 @@
     if (!state.session) return;
     const select = $("aiSourceSelect");
     const prevValue = select.value || "all";
-    select.innerHTML = `<option value="all">全部</option>`;
     if (state.aiMode === "favorites") {
       $("aiSourceLabel").textContent = "来源收藏夹";
-      state.aiFolders = await BiliBridge.bili("getFavoriteFolders");
-      for (const f of state.aiFolders) {
-        select.insertAdjacentHTML("beforeend", `<option value="${f.id}">${escapeHtml(f.title)} (${f.mediaCount})</option>`);
-      }
+      const folders = await BiliBridge.bili("getFavoriteFolders");
+      state.aiFolders = folders;
+      select.innerHTML = `<option value="all">全部收藏夹</option>` +
+        folders.map((f) => `<option value="${f.id}">${escapeHtml(f.title)} (${f.mediaCount})</option>`).join("");
     } else {
       $("aiSourceLabel").textContent = "来源关注分组";
-      state.aiGroups = await BiliBridge.bili("getFollowTags");
-      for (const g of state.aiGroups) {
-        select.insertAdjacentHTML("beforeend", `<option value="${g.id}">${escapeHtml(g.name)} (${g.count})</option>`);
-      }
+      const groups = await BiliBridge.bili("getFollowTags");
+      state.aiGroups = groups;
+      select.innerHTML = `<option value="all">全部关注</option>` +
+        groups.map((g) => `<option value="${g.id}">${escapeHtml(g.name)} (${g.count})</option>`).join("");
     }
     if ([...select.options].some((opt) => opt.value === prevValue)) {
       select.value = prevValue;
@@ -709,7 +714,7 @@
     const remain = updateCooldownUi();
     if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
 
-    const scope = $("aiSourceSelect").value || "all";
+    const scope = String($("aiSourceSelect").value || "all");
     state.stopRequested = false;
     state.aiItems = [];
     state.aiInvalidItems = [];
@@ -724,18 +729,20 @@
     $("aiStatusText").textContent = "正在准备扫描…";
 
     try {
-      await loadAiSources();
+      if (state.aiMode === "favorites" && !state.aiFolders.length) await loadAiSources();
+      if (state.aiMode === "following" && !state.aiGroups.length) await loadAiSources();
       if ([...$("aiSourceSelect").options].some((o) => o.value === scope)) $("aiSourceSelect").value = scope;
 
       if (state.aiMode === "favorites") {
         const targets = scope === "all" ? state.aiFolders : state.aiFolders.filter((f) => String(f.id) === scope);
+        if (!targets.length) throw new Error("未找到选定的收藏夹，请刷新后重试");
         const totalExpected = targets.reduce((sum, f) => sum + Number(f.mediaCount || 0), 0);
         const byAid = new Map();
         for (const folder of targets) {
           if (state.stopRequested) break;
           let page = 1;
           while (!state.stopRequested) {
-            $("aiStatusText").textContent = `扫描收藏夹“${folder.title}”第 ${page} 页（已扫 ${byAid.size} 项）…`;
+            $("aiStatusText").textContent = `正在扫描${scope === "all" ? "" : "选定"}收藏夹「${folder.title}」第 ${page} 页（已扫 ${byAid.size} 项）…`;
             const res = await BiliBridge.bili("getFavoriteResources", { mediaId: folder.id, page, pageSize: 20 });
             for (const v of res.list || []) {
               const existing = byAid.get(v.aid);

@@ -53,6 +53,10 @@ impl AuthCredentials {
         if !self.buvid4.is_empty() {
             parts.push(format!("buvid4={}", self.buvid4));
         }
+        if self.updated_at > 0 {
+            parts.push(format!("b_nut={}", self.updated_at));
+        }
+        parts.push("CURRENT_FNVAL=4048".to_string());
         parts.join("; ")
     }
 }

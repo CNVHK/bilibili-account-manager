@@ -80,9 +80,16 @@ async fn auth_import_cookie(state: State<'_, AppState>, cookie: String) -> Resul
 
 #[tauri::command]
 async fn auth_status(state: State<'_, AppState>) -> Result<Value, String> {
-    let creds = state.bili.get_creds();
+    let mut creds = state.bili.get_creds();
     if !creds.is_logged_in() {
         return Ok(json!({ "loggedIn": false }));
+    }
+    // 自动补齐 buvid3/buvid4 浏览器指纹，降低 412 / -352 风控概率
+    if creds.buvid3.is_empty() || creds.buvid4.is_empty() {
+        if ensure_buvid(state.bili.http(), &mut creds).await.is_ok() {
+            let _ = state.store.save_auth(&creds);
+            state.bili.set_creds(creds.clone());
+        }
     }
     match state.bili.get_session().await {
         Ok(session) => {

@@ -76,14 +76,42 @@ impl BiliClient {
         Ok(c)
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value, ApiError> {
-        let resp = self
-            .http
-            .get(format!("{API_ORIGIN}{path}"))
-            .header("Accept", "application/json")
+    fn with_browser_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("Origin", "https://space.bilibili.com")
             .header("Referer", "https://space.bilibili.com/")
+            .header("Sec-Fetch-Dest", "empty")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Site", "same-site")
+            .header("sec-ch-ua", "\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Google Chrome\";v=\"134\"")
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", "\"Windows\"")
             .header("Cookie", self.cookie_header())
+    }
+
+    fn sign_path_if_wbi(&self, endpoint: &str, params: &[(&str, String)]) -> String {
+        let key = self.wbi_key.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(k) = key {
+            let qs = sign_wbi_params(params, &k, crate::auth::now_unix());
+            format!("{endpoint}?{qs}")
+        } else {
+            let qs = params
+                .iter()
+                .map(|(k, v)| {
+                    let ek: String = url::form_urlencoded::byte_serialize(k.as_bytes()).collect();
+                    let ev: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
+                    format!("{ek}={ev}")
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("{endpoint}?{qs}")
+        }
+    }
+
+    async fn get_json(&self, path: &str) -> Result<Value, ApiError> {
+        let resp = self
+            .with_browser_headers(self.http.get(format!("{API_ORIGIN}{path}")))
             .send()
             .await
             .map_err(|e| {
@@ -104,13 +132,8 @@ impl BiliClient {
         form.push(("csrf_token".into(), csrf));
 
         let resp = self
-            .http
-            .post(format!("{API_ORIGIN}{path}"))
-            .header("Accept", "application/json")
-            .header("Origin", "https://space.bilibili.com")
-            .header("Referer", "https://space.bilibili.com/")
+            .with_browser_headers(self.http.post(format!("{API_ORIGIN}{path}")))
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("Cookie", self.cookie_header())
             .form(&form)
             .send()
             .await
@@ -172,7 +195,8 @@ impl BiliClient {
             }
             "getAccountDetail" => {
                 let mid = require_mid(&args["mid"])?;
-                self.get_account_detail(&mid).await
+                let need_activity = args.get("needActivity").and_then(Value::as_bool).unwrap_or(true);
+                self.get_account_detail(&mid, need_activity).await
             }
             "getRelation" => {
                 let mid = require_mid(&args["mid"])?;
@@ -323,8 +347,9 @@ impl BiliClient {
     }
 
     async fn get_relation_stat(&self, mid: &str) -> Result<Value, ApiError> {
+        let path = self.sign_path_if_wbi("/x/relation/stat", &[("vmid", mid.to_string())]);
         let data = self
-            .get_json(&format!("/x/relation/stat?vmid={mid}"))
+            .get_json(&path)
             .await
             .map_err(|e| e.with_op("relation-stat"))?;
         Ok(json!({
@@ -334,10 +359,9 @@ impl BiliClient {
         }))
     }
 
-    async fn get_account_detail(&self, mid: &str) -> Result<Value, ApiError> {
-        let data = self
-            .get_json(&format!("/x/web-interface/card?mid={mid}"))
-            .await?;
+    async fn get_account_detail(&self, mid: &str, need_activity: bool) -> Result<Value, ApiError> {
+        let card_path = self.sign_path_if_wbi("/x/web-interface/card", &[("mid", mid.to_string())]);
+        let data = self.get_json(&card_path).await?;
         let card = &data["card"];
         let follower = data.get("follower").and_then(Value::as_i64);
         let following = card.get("attention").and_then(Value::as_i64);
@@ -346,31 +370,28 @@ impl BiliClient {
         let mut post_timestamps: Vec<i64> = Vec::new();
         let mut activity_known = false;
 
-        let feed_path = {
-            let key = self.wbi_key.read().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(k) = key {
-                let qs = sign_wbi_params(&[("host_mid", mid.to_string())], &k, crate::auth::now_unix());
-                format!("/x/polymer/web-dynamic/v1/feed/space?{qs}")
-            } else {
-                format!("/x/polymer/web-dynamic/v1/feed/space?host_mid={mid}")
-            }
-        };
+        if need_activity && total_posts != Some(0) {
+            let feed_path = self.sign_path_if_wbi(
+                "/x/polymer/web-dynamic/v1/feed/space",
+                &[("host_mid", mid.to_string())],
+            );
 
-        if let Ok(feed) = self.get_json(&feed_path).await {
-            if let Some(entries) = feed["items"].as_array() {
-                for entry in entries {
-                    let is_av = entry["modules"]["module_dynamic"]["major"]["archive"].is_object()
-                        || entry["type"].as_str() == Some("DYNAMIC_TYPE_AV");
-                    if is_av {
-                        if let Some(ts) = entry["modules"]["module_author"]["pub_ts"].as_i64() {
-                            if ts > 0 {
-                                post_timestamps.push(ts);
+            if let Ok(feed) = self.get_json(&feed_path).await {
+                if let Some(entries) = feed["items"].as_array() {
+                    for entry in entries {
+                        let is_av = entry["modules"]["module_dynamic"]["major"]["archive"].is_object()
+                            || entry["type"].as_str() == Some("DYNAMIC_TYPE_AV");
+                        if is_av {
+                            if let Some(ts) = entry["modules"]["module_author"]["pub_ts"].as_i64() {
+                                if ts > 0 {
+                                    post_timestamps.push(ts);
+                                }
                             }
                         }
                     }
+                    post_timestamps.sort_by(|a, b| b.cmp(a));
+                    activity_known = true;
                 }
-                post_timestamps.sort_by(|a, b| b.cmp(a));
-                activity_known = true;
             }
         }
 
