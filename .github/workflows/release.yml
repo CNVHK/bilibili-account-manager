@@ -24,11 +24,11 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist-win | Out-Null
-          Copy-Item "src-tauri/target/release/bili-manager.exe" "dist-win/B站管理助手-Win便携版.exe"
+          Copy-Item "src-tauri/target/release/bili-manager.exe" "dist-win/BiliManager-Win-Portable.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-portable-exe
-          path: dist-win/B站管理助手-Win便携版.exe
+          path: dist-win/BiliManager-Win-Portable.exe
 
   build-android:
     runs-on: ubuntu-latest
@@ -61,7 +61,7 @@ jobs:
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           keytool -genkeypair -v -keystore release.keystore -storepass bilimanager -keypass bilimanager -alias bilimanager -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=BiliManager, O=OpenSource, C=CN"
           "$BUILD_TOOLS/zipalign" -f 4 "$RAW_APK" dist-android/aligned.apk
-          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:bilimanager --key-pass pass:bilimanager --ks-key-alias bilimanager --out dist-android/B站管理助手-Android-arm64.apk dist-android/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign --ks release.keystore --ks-pass pass:bilimanager --key-pass pass:bilimanager --ks-key-alias bilimanager --out dist-android/BiliManager-Android-arm64.apk dist-android/aligned.apk
           rm -f dist-android/aligned.apk release.keystore
       - uses: actions/upload-artifact@v4
         with:
