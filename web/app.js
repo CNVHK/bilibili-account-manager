@@ -23,6 +23,7 @@
     stopRequested: false,
     candidates: [],
     selected: new Set(),
+    cleanupResume: null,
     safety: { ...BiliTaskSafety.DEFAULTS },
     cooldown: null,
     statsCache: {},
@@ -74,7 +75,7 @@
     const remain = BiliTaskSafety.remainingCooldown(state.cooldown);
     const badge = $("cooldownBadge");
     if (remain > 0) {
-      badge.textContent = `风控冷却 ${BiliTaskSafety.formatDuration(remain)}`;
+      badge.textContent = `冷却 ${BiliTaskSafety.formatDuration(remain)} · 点此解除`;
       badge.classList.remove("is-hidden");
     } else {
       state.cooldown = null;
@@ -83,11 +84,43 @@
     return remain;
   }
 
+  async function clearCooldown() {
+    state.cooldown = null;
+    await BiliBridge.storageRemove(KEYS.cooldown).catch(() => {});
+    updateCooldownUi();
+    showToast("已手动解除风控冷却，可继续从断点扫描或执行");
+  }
+
   async function triggerCooldown(reason) {
+    if (Number(state.safety.cooldownMinutes) <= 0) {
+      await addLog(`检测到风控（冷却已设为 0 分钟，仅断点暂停）：${reason}`);
+      return;
+    }
     state.cooldown = BiliTaskSafety.createCooldown(state.safety, reason);
     await BiliBridge.storageSet(KEYS.cooldown, state.cooldown).catch(() => {});
     updateCooldownUi();
-    await addLog(`触发风控冷却：${reason}`);
+    await addLog(`触发风控冷却（${state.safety.cooldownMinutes} 分钟）：${reason}`);
+  }
+
+  function updateCleanupResumeUi() {
+    const hasResume = Boolean(state.cleanupResume && state.cleanupResume.kind === state.tab);
+    $("scanBtn").textContent = hasResume ? `继续扫描（已扫 ${state.cleanupResume.scanned}）` : "开始扫描";
+    $("restartScanBtn").classList.toggle("is-hidden", !hasResume || state.running);
+  }
+
+  async function callWithRiskBackoff(fn, onRetryNotice) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!BiliTaskSafety.isRiskError(err) || state.stopRequested) throw err;
+      if (onRetryNotice) onRetryNotice("遇到 B站短暂限流，自动等待 4 秒后重试（保留已有进度）…");
+      if (!(await interruptibleSleep(4000))) {
+        const stopErr = new Error("用户已暂停");
+        stopErr.userStopped = true;
+        throw stopErr;
+      }
+      return await fn();
+    }
   }
 
   function requireLogin() {
@@ -179,8 +212,10 @@
       if (prevTab !== tab && (prevTab === "following" || prevTab === "fans")) {
         state.candidates = [];
         state.selected.clear();
+        state.cleanupResume = null;
         renderCandidates();
       }
+      updateCleanupResumeUi();
     } else if (tab === "ai") {
       loadAiSources().catch(() => {});
       renderRollbacks();
@@ -522,45 +557,69 @@
     }).join("") + (state.candidates.length > 200 ? `<div class="muted" style="text-align:center;padding:8px;">仅展示前 200 项，共 ${state.candidates.length} 项</div>` : "");
   }
 
-  async function runCleanupScan() {
+  async function runCleanupScan(restart = false) {
     if (!requireLogin() || state.running) return;
     const remain = updateCooldownUi();
-    if (remain > 0) return showToast(`处于风控冷却中，请等待 ${BiliTaskSafety.formatDuration(remain)}`, true);
-
-    state.running = true;
-    state.stopRequested = false;
-    state.candidates = [];
-    state.selected.clear();
-    $("scanBtn").disabled = true;
-    $("pauseBtn").disabled = false;
-    $("scanProgressWrap").classList.remove("is-hidden");
-    renderCandidates();
+    if (remain > 0) return showToast(`处于风控冷却中（${BiliTaskSafety.formatDuration(remain)}），可点击左下角徽章手动解除`, true);
 
     const kind = state.tab === "fans" ? "fans" : "following";
+    const resuming = !restart && Boolean(state.cleanupResume && state.cleanupResume.kind === kind);
     const c = readCleanupCriteria();
     const needActivity = kind === "following" && needsActivityLookup(c);
     const needDetail = kind === "following" && needsDetailLookup(c);
     const needFollower = kind === "following" && !needDetail && needsFollowerLookup(c);
 
-    let page = Math.floor(c.skipCount / 50) + 1;
-    let skipInFirstPage = c.skipCount % 50;
-    let scanned = 0;
-    let lookupCount = 0;
+    state.running = true;
+    state.stopRequested = false;
+    if (!resuming) {
+      state.candidates = [];
+      state.selected.clear();
+      state.cleanupResume = null;
+    }
+    $("scanBtn").disabled = true;
+    $("restartScanBtn").classList.add("is-hidden");
+    $("pauseBtn").disabled = false;
+    $("scanProgressWrap").classList.remove("is-hidden");
+    renderCandidates();
+
+    const seenMids = new Set(state.candidates.map((x) => x.mid));
+    let page = resuming ? state.cleanupResume.page : Math.floor(c.skipCount / 50) + 1;
+    let skipInFirstPage = resuming ? state.cleanupResume.itemOffset : c.skipCount % 50;
+    let scanned = resuming ? state.cleanupResume.scanned : 0;
+    let lookupCount = resuming ? state.cleanupResume.lookupCount : 0;
+    let unsavedLookups = 0;
+    let finishedAll = false;
 
     try {
       while (!state.stopRequested && scanned < c.maxScan) {
-        $("scanStatusText").textContent = `正在读取第 ${page} 页${needDetail ? "（含公开投稿资料补查）" : ""}…`;
-        const res = await BiliBridge.bili("getRelationsPage", { kind, page, pageSize: 50 });
+        $("scanStatusText").textContent = `正在读取第 ${page} 页${needDetail ? "（含投稿资料补查）" : ""}…`;
+        const res = await callWithRiskBackoff(
+          () => BiliBridge.bili("getRelationsPage", { kind, page, pageSize: 50 }),
+          (msg) => { $("scanStatusText").textContent = msg; }
+        );
         const rawItems = res.list || [];
-        const items = skipInFirstPage > 0 ? rawItems.slice(skipInFirstPage) : rawItems;
-        skipInFirstPage = 0;
         const total = Math.min(Math.max(0, (res.total || rawItems.length) - c.skipCount), c.maxScan);
-        if (!rawItems.length) break;
+        if (!rawItems.length) {
+          finishedAll = true;
+          break;
+        }
 
-        for (let item of items) {
-          if (state.stopRequested || scanned >= c.maxScan) break;
-          scanned += 1;
-          if (c.whitelist.has(item.mid)) continue;
+        const startIdx = skipInFirstPage;
+        skipInFirstPage = 0;
+
+        for (let idx = startIdx; idx < rawItems.length; idx += 1) {
+          if (state.stopRequested || scanned >= c.maxScan) {
+            state.cleanupResume = { kind, page, itemOffset: idx, scanned, lookupCount };
+            break;
+          }
+          let item = rawItems[idx];
+          if (c.whitelist.has(item.mid)) {
+            scanned += 1;
+            continue;
+          }
+
+          // 在发起可能触发风控的补查前，先记录精确断点（绝不丢失已有成果）
+          state.cleanupResume = { kind, page, itemOffset: idx, scanned, lookupCount };
 
           if (needDetail) {
             const cached = state.statsCache[item.mid];
@@ -568,13 +627,17 @@
             if (cacheHit) {
               item = { ...item, ...cached };
             } else {
-              const weight = lookupCount >= 300 ? 1.8 : 1.2;
-              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
+              const weight = lookupCount >= 300 ? 1.5 : 1.1;
+              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight, state.safety.profile);
               if (!(await interruptibleSleep(pace.delay))) break;
-              $("scanStatusText").textContent = `正在补查公开资料：${item.name}…`;
-              const detail = await BiliBridge.bili("getAccountDetail", { mid: item.mid, needActivity });
+              $("scanStatusText").textContent = `正在补查投稿与资料：${item.name}…`;
+              const detail = await callWithRiskBackoff(
+                () => BiliBridge.bili("getAccountDetail", { mid: item.mid, needActivity }),
+                (msg) => { $("scanStatusText").textContent = msg; }
+              );
               item = { ...item, ...detail };
               lookupCount += 1;
+              unsavedLookups += 1;
               state.statsCache[item.mid] = { ...(cached || {}), ...detail, hasDetail: true, hasActivity: needActivity || Boolean(cached?.hasActivity), fetchedAt: Date.now() };
             }
           } else if (needFollower && item.follower === null) {
@@ -582,22 +645,43 @@
             if (cached && cached.follower != null && Date.now() - cached.fetchedAt <= CACHE_TTL) {
               item.follower = cached.follower;
             } else {
-              const weight = lookupCount >= 500 ? 1.5 : 1;
-              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight);
+              const weight = lookupCount >= 500 ? 1.4 : 1;
+              const pace = BiliTaskSafety.nextLookupDelay(lookupCount, Math.random(), weight, state.safety.profile);
               if (!(await interruptibleSleep(pace.delay))) break;
-              const stat = await BiliBridge.bili("getRelationStat", { mid: item.mid });
+              const stat = await callWithRiskBackoff(
+                () => BiliBridge.bili("getRelationStat", { mid: item.mid }),
+                (msg) => { $("scanStatusText").textContent = msg; }
+              );
               item.follower = stat.follower;
               lookupCount += 1;
+              unsavedLookups += 1;
               state.statsCache[item.mid] = { ...(cached || {}), follower: stat.follower, following: stat.following, fetchedAt: Date.now() };
             }
           }
 
-          if (kind === "following") {
-            const reasons = evaluateFollowing(item, c);
-            if (reasons) state.candidates.push({ ...item, reason: reasons.join(" · ") });
-          } else {
-            const { score, reasons } = scoreFanRisk(item, c);
-            if (score >= c.riskThreshold) state.candidates.push({ ...item, reason: `风险 ${score} · ${reasons.join("、")}` });
+          scanned += 1;
+          state.cleanupResume = { kind, page, itemOffset: idx + 1, scanned, lookupCount };
+
+          if (!seenMids.has(item.mid)) {
+            if (kind === "following") {
+              const reasons = evaluateFollowing(item, c);
+              if (reasons) {
+                seenMids.add(item.mid);
+                state.candidates.push({ ...item, reason: reasons.join(" · ") });
+              }
+            } else {
+              const { score, reasons } = scoreFanRisk(item, c);
+              if (score >= c.riskThreshold) {
+                seenMids.add(item.mid);
+                state.candidates.push({ ...item, reason: `风险 ${score} · ${reasons.join("、")}` });
+              }
+            }
+          }
+
+          if (unsavedLookups >= 20) {
+            unsavedLookups = 0;
+            state.statsCache = BiliTaskSafety.pruneCache(state.statsCache, CACHE_TTL);
+            BiliBridge.storageSet(KEYS.statsCache, state.statsCache).catch(() => {});
           }
 
           const pct = total > 0 ? Math.min(100, Math.round((scanned / total) * 100)) : 0;
@@ -606,29 +690,44 @@
         }
 
         renderCandidates();
-        if (rawItems.length < 50) break;
+        if (state.stopRequested || scanned >= c.maxScan) break;
+        if (rawItems.length < 50) {
+          finishedAll = true;
+          break;
+        }
         page += 1;
-        if (!(await interruptibleSleep(350))) break;
+        state.cleanupResume = { kind, page, itemOffset: 0, scanned, lookupCount };
+        if (!(await interruptibleSleep(260))) break;
       }
 
+      if (finishedAll || (!state.stopRequested && scanned >= c.maxScan)) {
+        state.cleanupResume = null;
+      }
       state.statsCache = BiliTaskSafety.pruneCache(state.statsCache, CACHE_TTL);
       await BiliBridge.storageSet(KEYS.statsCache, state.statsCache).catch(() => {});
-      $("scanStatusText").textContent = state.stopRequested ? `已暂停（已扫 ${scanned} 项）` : `扫描完成，共筛选出 ${state.candidates.length} 项`;
-      await addLog(`${kind === "following" ? "关注" : "粉丝"}扫描完成：扫描 ${scanned}，候选 ${state.candidates.length}`);
+      $("scanStatusText").textContent = state.cleanupResume
+        ? `已在第 ${scanned} 项暂停，已保留 ${state.candidates.length} 项候选（可点击“继续扫描”续跑或直接清理）`
+        : `扫描完成，共筛选出 ${state.candidates.length} 项`;
+      await addLog(`${kind === "following" ? "关注" : "粉丝"}扫描${state.cleanupResume ? "暂停保留断点" : "完成"}：扫描 ${scanned}，候选 ${state.candidates.length}`);
     } catch (err) {
-      if (BiliTaskSafety.isRiskError(err)) {
+      state.statsCache = BiliTaskSafety.pruneCache(state.statsCache, CACHE_TTL);
+      await BiliBridge.storageSet(KEYS.statsCache, state.statsCache).catch(() => {});
+      if (err?.userStopped) {
+        $("scanStatusText").textContent = `已在第 ${scanned} 项暂停，已保留 ${state.candidates.length} 项候选`;
+      } else if (BiliTaskSafety.isRiskError(err)) {
         const msg = BiliTaskSafety.riskPauseMessage(err);
         await triggerCooldown(msg);
-        $("scanStatusText").textContent = msg;
-        showToast(msg, true);
+        $("scanStatusText").textContent = `${msg}（已保留 ${state.candidates.length} 项候选，可续跑或直接清理）`;
+        showToast(`${msg}，已保留 ${state.candidates.length} 项成果`, true);
       } else {
-        $("scanStatusText").textContent = err.message || "扫描失败";
+        $("scanStatusText").textContent = `${err.message || "扫描失败"}（已保留 ${state.candidates.length} 项候选）`;
         showToast(err.message || "扫描失败", true);
       }
     } finally {
       state.running = false;
       $("scanBtn").disabled = false;
       $("pauseBtn").disabled = true;
+      updateCleanupResumeUi();
       renderCandidates();
     }
   }
@@ -1261,7 +1360,9 @@
         $("presetHint").textContent = FOLLOWING_PRESETS.custom.hint;
       });
     }
-    $("scanBtn").addEventListener("click", runCleanupScan);
+    $("cooldownBadge").addEventListener("click", clearCooldown);
+    $("scanBtn").addEventListener("click", () => runCleanupScan(false));
+    $("restartScanBtn").addEventListener("click", () => runCleanupScan(true));
     $("pauseBtn").addEventListener("click", () => { state.stopRequested = true; });
     $("fanAction").addEventListener("change", renderCandidates);
     $("selectAllBtn").addEventListener("click", () => {

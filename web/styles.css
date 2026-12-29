@@ -292,7 +292,8 @@ html, body {
   padding: 5px 10px; border-radius: 999px; font-size: 11px; text-align: center;
   background: var(--surface-soft); color: var(--muted); border: 1px solid var(--line);
 }
-.cooldown-badge { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.cooldown-badge { background: var(--danger-soft); color: var(--danger); border-color: transparent; cursor: pointer; font: inherit; font-size: 11px; }
+.cooldown-badge:hover { filter: brightness(1.1); }
 
 .main-column {
   display: flex;

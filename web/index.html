@@ -32,7 +32,7 @@
         </button>
       </nav>
       <div class="sidebar-footer">
-        <div id="cooldownBadge" class="cooldown-badge is-hidden">冷却中</div>
+        <button id="cooldownBadge" class="cooldown-badge is-hidden" type="button" title="点击可立即解除冷却">冷却中</button>
         <div id="portableBadge" class="portable-badge">便携模式</div>
       </div>
     </aside>
@@ -205,6 +205,7 @@
 
             <div class="action-bar">
               <button id="scanBtn" class="btn btn-primary" type="button">开始扫描</button>
+              <button id="restartScanBtn" class="btn btn-secondary is-hidden" type="button">重新扫描</button>
               <button id="pauseBtn" class="btn btn-ghost" type="button" disabled>暂停</button>
               <span id="scanStatusText" class="muted status-inline">准备就绪</span>
             </div>
@@ -361,19 +362,22 @@
             <h3>风控安全设置</h3>
             <div class="form-row" style="margin-top:10px;">
               <label>
-                <span>写入节奏</span>
+                <span>扫描与写入节奏</span>
                 <select id="safetyProfile">
-                  <option value="balanced">均衡（约 2 秒/次，每 20 次休息）</option>
-                  <option value="conservative">稳健（约 3.2 秒/次，每 12 次休息）</option>
+                  <option value="fast">极速（补查 ~0.22s，写入 ~1.2s）</option>
+                  <option value="balanced" selected>均衡（补查 ~0.32s，写入 ~1.8s，推荐）</option>
+                  <option value="conservative">稳健（补查 ~0.55s，写入 ~3.0s）</option>
                 </select>
               </label>
               <label>
                 <span>风控冷却时长</span>
                 <select id="safetyCooldown">
+                  <option value="0">0 分钟（仅断点暂停，不锁定）</option>
+                  <option value="1">1 分钟</option>
+                  <option value="2" selected>2 分钟（推荐）</option>
+                  <option value="5">5 分钟</option>
                   <option value="10">10 分钟</option>
-                  <option value="20" selected>20 分钟</option>
-                  <option value="30">30 分钟</option>
-                  <option value="60">60 分钟</option>
+                  <option value="20">20 分钟</option>
                 </select>
               </label>
             </div>

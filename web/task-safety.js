@@ -6,18 +6,26 @@
   "use strict";
 
   const STORAGE_KEY = "taskSafety.settings.v1";
-  const DEFAULTS = Object.freeze({ profile: "balanced", cooldownMinutes: 20 });
+  const DEFAULTS = Object.freeze({ profile: "balanced", cooldownMinutes: 2 });
   const PROFILES = Object.freeze({
-    conservative: Object.freeze({ label: "稳健", baseDelay: 3200, jitter: 0.35, restEvery: 12, restDuration: 20000 }),
-    balanced: Object.freeze({ label: "均衡", baseDelay: 2000, jitter: 0.25, restEvery: 20, restDuration: 12000 })
+    fast: Object.freeze({ label: "极速", baseDelay: 1200, jitter: 0.25, restEvery: 25, restDuration: 5000 }),
+    balanced: Object.freeze({ label: "均衡", baseDelay: 1800, jitter: 0.25, restEvery: 20, restDuration: 8000 }),
+    conservative: Object.freeze({ label: "稳健", baseDelay: 3000, jitter: 0.35, restEvery: 12, restDuration: 15000 })
   });
-  const LOOKUP_PROFILE = Object.freeze({ baseDelay: 450, jitter: 0.4, restEvery: 100, restDuration: 12000 });
+  const LOOKUP_PROFILES = Object.freeze({
+    fast: Object.freeze({ baseDelay: 220, jitter: 0.35, restEvery: 120, restDuration: 3000 }),
+    balanced: Object.freeze({ baseDelay: 320, jitter: 0.35, restEvery: 100, restDuration: 5000 }),
+    conservative: Object.freeze({ baseDelay: 550, jitter: 0.4, restEvery: 60, restDuration: 8000 })
+  });
+  const LOOKUP_PROFILE = LOOKUP_PROFILES.balanced;
 
   function normalizeSettings(value) {
     const source = value && typeof value === "object" ? value : {};
+    const validCooldowns = [0, 1, 2, 5, 10, 20, 30, 60];
+    const parsedCd = Number(source.cooldownMinutes);
     return {
       profile: PROFILES[source.profile] ? source.profile : DEFAULTS.profile,
-      cooldownMinutes: [10, 20, 30, 60].includes(Number(source.cooldownMinutes)) ? Number(source.cooldownMinutes) : DEFAULTS.cooldownMinutes
+      cooldownMinutes: source.cooldownMinutes !== undefined && validCooldowns.includes(parsedCd) ? parsedCd : DEFAULTS.cooldownMinutes
     };
   }
 
@@ -35,9 +43,10 @@
 
   function riskPauseMessage(error) {
     if (!isRiskError(error)) return String(error?.message || error || "扫描请求失败");
-    if (error?.operation === "relation-stat") return "B站限制了连续资料读取，扫描已在安全检查点暂停";
-    if (error?.operation === "relations-page") return "B站限制了关系列表读取，扫描已在安全检查点暂停";
-    return "B站限制了连续请求，任务已在安全检查点暂停";
+    if (error?.operation === "relation-stat") return "B站限制了连续资料读取，已保留当前成果并在断点暂停";
+    if (error?.operation === "relations-page") return "B站限制了关系列表读取，已保留当前成果并在断点暂停";
+    if (error?.operation === "account-activity") return "B站限制了投稿记录读取，已保留当前成果并在断点暂停";
+    return "B站限制了连续请求，已保留当前成果并在断点暂停";
   }
 
   function nextDelay(settings, completedCount, randomValue = Math.random()) {
@@ -49,11 +58,12 @@
     return { delay: jittered + rest, requestDelay: jittered, rest, profile: normalized.profile };
   }
 
-  function nextLookupDelay(completedCount, randomValue = Math.random(), weight = 1) {
+  function nextLookupDelay(completedCount, randomValue = Math.random(), weight = 1, profileName = "balanced") {
+    const profile = LOOKUP_PROFILES[profileName] || LOOKUP_PROFILES.balanced;
     const random = Math.min(1, Math.max(0, Number(randomValue) || 0));
     const safeWeight = Math.max(1, Math.min(3, Number(weight) || 1));
-    const jittered = Math.round(LOOKUP_PROFILE.baseDelay * safeWeight * (1 - LOOKUP_PROFILE.jitter + random * LOOKUP_PROFILE.jitter * 2));
-    const rest = completedCount > 0 && completedCount % LOOKUP_PROFILE.restEvery === 0 ? LOOKUP_PROFILE.restDuration : 0;
+    const jittered = Math.round(profile.baseDelay * safeWeight * (1 - profile.jitter + random * profile.jitter * 2));
+    const rest = completedCount > 0 && completedCount % profile.restEvery === 0 ? profile.restDuration : 0;
     return { delay: jittered + rest, requestDelay: jittered, rest, weight: safeWeight };
   }
 
@@ -102,5 +112,5 @@
     return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(milliseconds) || 0)));
   }
 
-  return { STORAGE_KEY, DEFAULTS, PROFILES, LOOKUP_PROFILE, normalizeSettings, errorCode, isRiskError, riskPauseMessage, nextDelay, nextLookupDelay, pruneCache, createCooldown, remainingCooldown, formatDuration, taskSummary, sleep };
+  return { STORAGE_KEY, DEFAULTS, PROFILES, LOOKUP_PROFILE, LOOKUP_PROFILES, normalizeSettings, errorCode, isRiskError, riskPauseMessage, nextDelay, nextLookupDelay, pruneCache, createCooldown, remainingCooldown, formatDuration, taskSummary, sleep };
 });

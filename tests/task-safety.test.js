@@ -11,27 +11,33 @@ test("recognizes B站 risk-control responses", () => {
 test("risk pause message distinguishes scan request stages", () => {
   assert.equal(
     safety.riskPauseMessage({ code: -352, operation: "relation-stat" }),
-    "B站限制了连续资料读取，扫描已在安全检查点暂停"
+    "B站限制了连续资料读取，已保留当前成果并在断点暂停"
   );
   assert.equal(
     safety.riskPauseMessage({ code: -352, operation: "relations-page" }),
-    "B站限制了关系列表读取，扫描已在安全检查点暂停"
+    "B站限制了关系列表读取，已保留当前成果并在断点暂停"
+  );
+  assert.equal(
+    safety.riskPauseMessage({ code: -352, operation: "account-activity" }),
+    "B站限制了投稿记录读取，已保留当前成果并在断点暂停"
   );
 });
 
 test("adaptive pacing stays inside the configured jitter range", () => {
   const low = safety.nextDelay({ profile: "balanced" }, 1, 0);
   const high = safety.nextDelay({ profile: "balanced" }, 1, 1);
-  assert.equal(low.delay, 1500);
-  assert.equal(high.delay, 2500);
-  assert.equal(safety.nextDelay({ profile: "balanced" }, 20, 0.5).rest, 12000);
+  assert.equal(low.delay, 1350);
+  assert.equal(high.delay, 2250);
+  assert.equal(safety.nextDelay({ profile: "balanced" }, 20, 0.5).rest, 8000);
+  assert.equal(safety.nextDelay({ profile: "fast" }, 1, 0.5).requestDelay, 1200);
 });
 
-test("lookup pacing is slower and rests after a bounded batch", () => {
-  assert.equal(safety.nextLookupDelay(1, 0).delay, 270);
-  assert.equal(safety.nextLookupDelay(1, 1).delay, 630);
-  assert.equal(safety.nextLookupDelay(100, 0.5).rest, 12000);
-  assert.equal(safety.nextLookupDelay(1, 0.5, 2).requestDelay, 900);
+test("lookup pacing supports fast, balanced, and conservative profiles", () => {
+  assert.equal(safety.nextLookupDelay(1, 0, 1, "balanced").delay, 208);
+  assert.equal(safety.nextLookupDelay(1, 1, 1, "balanced").delay, 432);
+  assert.equal(safety.nextLookupDelay(100, 0.5, 1, "balanced").rest, 5000);
+  assert.equal(safety.nextLookupDelay(1, 0.5, 2, "balanced").requestDelay, 640);
+  assert.equal(safety.nextLookupDelay(1, 0.5, 1, "fast").requestDelay, 220);
 });
 
 test("lookup cache removes expired and oldest excess records", () => {
@@ -43,10 +49,13 @@ test("lookup cache removes expired and oldest excess records", () => {
   assert.deepEqual(cache, { newer: { fetchedAt: 950, follower: 2 } });
 });
 
-test("cooldown uses configured duration", () => {
-  const cooldown = safety.createCooldown({ profile: "balanced", cooldownMinutes: 30 }, "risk", 1000);
-  assert.equal(cooldown.until, 1801000);
-  assert.equal(safety.remainingCooldown(cooldown, 601000), 1200000);
+test("cooldown uses configured duration and supports 0 minutes", () => {
+  const cooldown = safety.createCooldown({ profile: "balanced", cooldownMinutes: 5 }, "risk", 1000);
+  assert.equal(cooldown.until, 301000);
+  assert.equal(safety.remainingCooldown(cooldown, 101000), 200000);
+
+  const zero = safety.createCooldown({ profile: "balanced", cooldownMinutes: 0 }, "risk", 1000);
+  assert.equal(safety.remainingCooldown(zero, 1000), 0);
 });
 
 test("task summary separates completed, failed and pending items", () => {
