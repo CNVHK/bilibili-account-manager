@@ -9,7 +9,7 @@
     safety: "settings.safety.v1",
     theme: "settings.theme.v1",
     cooldown: "safety.cooldown.v1",
-    statsCache: "cache.followingStats.v1",
+    statsCache: "cache.followingStats.v2",
     logs: "logs.v1",
     rollbacks: "ai.rollbacks.v1",
     baselines: "ai.baselines.v1"
@@ -451,7 +451,11 @@
     }
     if (c.recentPostMax !== null) {
       const cutoff = nowSec - c.recentWindow * 86400;
-      const count = item.activityKnown ? (item.postTimestamps || []).filter((ts) => ts >= cutoff).length : null;
+      const count = item.totalPosts === 0
+        ? 0
+        : item.activityKnown
+          ? (item.postTimestamps || []).filter((ts) => ts >= cutoff).length
+          : null;
       const val = count == null ? null : count <= c.recentPostMax;
       rules.push({ val, reason: count == null ? "近期投稿未知" : `近${c.recentWindow}天 ${count} 稿` });
     }

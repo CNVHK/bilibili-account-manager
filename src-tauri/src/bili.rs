@@ -365,32 +365,45 @@ impl BiliClient {
         let card = &data["card"];
         let follower = data.get("follower").and_then(Value::as_i64);
         let following = card.get("attention").and_then(Value::as_i64);
-        let total_posts = data.get("archive_count").and_then(Value::as_i64);
+        let mut total_posts = data.get("archive_count").and_then(Value::as_i64);
 
         let mut post_timestamps: Vec<i64> = Vec::new();
-        let mut activity_known = false;
+        let mut activity_known = total_posts == Some(0);
 
         if need_activity && total_posts != Some(0) {
-            let feed_path = self.sign_path_if_wbi(
-                "/x/polymer/web-dynamic/v1/feed/space",
-                &[("host_mid", mid.to_string())],
+            let arc_path = self.sign_path_if_wbi(
+                "/x/space/wbi/arc/search",
+                &[
+                    ("mid", mid.to_string()),
+                    ("pn", "1".to_string()),
+                    ("ps", "30".to_string()),
+                    ("order", "pubdate".to_string()),
+                ],
             );
 
-            if let Ok(feed) = self.get_json(&feed_path).await {
-                if let Some(entries) = feed["items"].as_array() {
-                    for entry in entries {
-                        let is_av = entry["modules"]["module_dynamic"]["major"]["archive"].is_object()
-                            || entry["type"].as_str() == Some("DYNAMIC_TYPE_AV");
-                        if is_av {
-                            if let Some(ts) = entry["modules"]["module_author"]["pub_ts"].as_i64() {
+            match self.get_json(&arc_path).await {
+                Ok(arc) => {
+                    if let Some(count) = arc["page"]["count"].as_i64() {
+                        if total_posts.is_none() || count > 0 {
+                            total_posts = Some(count);
+                        }
+                    }
+                    if let Some(vlist) = arc["list"]["vlist"].as_array() {
+                        for video in vlist {
+                            if let Some(ts) = video["created"].as_i64() {
                                 if ts > 0 {
                                     post_timestamps.push(ts);
                                 }
                             }
                         }
+                        post_timestamps.sort_by(|a, b| b.cmp(a));
                     }
-                    post_timestamps.sort_by(|a, b| b.cmp(a));
                     activity_known = true;
+                }
+                Err(err) => {
+                    if matches!(err.code, Some(-352 | -412 | 412 | 429)) {
+                        return Err(err.with_op("account-activity"));
+                    }
                 }
             }
         }
@@ -402,6 +415,14 @@ impl BiliClient {
             _ => None,
         };
 
+        let is_abnormal = if let Some(silence) = card.get("silence").and_then(Value::as_i64) {
+            Some(silence == 1)
+        } else if let Some(spacesta) = card.get("spacesta").and_then(Value::as_i64) {
+            Some(spacesta == -2)
+        } else {
+            None
+        };
+
         Ok(json!({
             "mid": mid,
             "follower": follower,
@@ -411,7 +432,7 @@ impl BiliClient {
             "activityKnown": activity_known,
             "lastPostAt": post_timestamps.first().copied(),
             "neverPosted": never_posted,
-            "isAbnormal": card.get("silence").and_then(Value::as_i64).map(|s| s == 1),
+            "isAbnormal": is_abnormal,
             "level": card["level_info"]["current_level"].as_i64()
         }))
     }
@@ -975,6 +996,26 @@ mod live_smoke_tests {
 
         let following = client.dispatch("getRelationsPage", &json!({"kind": "following", "page": 1, "pageSize": 5})).await.expect("following failed");
         assert!(following["list"].is_array());
+        if let Some(list) = following["list"].as_array() {
+            for u in list.iter().take(3) {
+                let mid = u["mid"].as_str().unwrap_or("");
+                let name = u["name"].as_str().unwrap_or("");
+                let detail = client.get_account_detail(mid, true).await.expect("get_account_detail failed");
+                let total_posts = detail["totalPosts"].as_i64().unwrap_or(0);
+                println!(
+                    "VERIFIED {name} ({mid}): totalPosts={total_posts}, activityKnown={}, lastPostAt={:?}, timestamps={}, isAbnormal={:?}",
+                    detail["activityKnown"],
+                    detail["lastPostAt"].as_i64(),
+                    detail["postTimestamps"].as_array().map(|a| a.len()).unwrap_or(0),
+                    detail["isAbnormal"]
+                );
+                assert_eq!(detail["activityKnown"].as_bool(), Some(true));
+                if total_posts > 0 {
+                    assert!(detail["lastPostAt"].as_i64().unwrap_or(0) > 0, "expected valid lastPostAt for {name}");
+                    assert!(!detail["postTimestamps"].as_array().unwrap().is_empty(), "expected non-empty postTimestamps for {name}");
+                }
+            }
+        }
 
         let fans = client.dispatch("getRelationsPage", &json!({"kind": "fans", "page": 1, "pageSize": 5})).await.expect("fans failed");
         assert!(fans["list"].is_array());
